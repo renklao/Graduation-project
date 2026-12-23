@@ -80,3 +80,16 @@ conda run -n bishe --no-capture-output python evaluate.py --out artifacts/resnet
 
 
 
+## 单张图片分类可视化
+
+在 `bishe` 环境从 PowerShell 运行：
+
+```powershell
+# 弹出窗口手动选择图片
+conda run -n bishe --no-capture-output python predict_image.py
+
+# 或直接指定路径
+conda run -n bishe --no-capture-output python predict_image.py --image "C:\Users\31293\Pictures\your-image.jpg"
+```
+
+结果写入 `artifacts/predictions/`，每张图会生成包含原图、Top-1、Top-5候选及 softmax 分数的 PNG，以及相应 JSON。模型是 CIFAR-100 分类器，只能在其100个类别中选择；建议用 CIFAR-100 风格的32×32小图观察演示，不要把任意互联网图片上的高 softmax 分数解读为可靠判断。输入会直接缩放为32×32，长宽比不一致的图像会变形；展示面板仍保留原图比例。
