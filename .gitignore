@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+data/*.tar.gz
+data/cifar-100-python/
+artifacts/**/*.pt
+artifacts/**/*.tmp
