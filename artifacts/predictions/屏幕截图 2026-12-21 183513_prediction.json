@@ -1,0 +1,40 @@
+{
+  "image": "C:\\Users\\31293\\Pictures\\Screenshots\\屏幕截图 2026-12-21 183513.png",
+  "model": "CIFAR-100 CIFAR-ResNet-18",
+  "device": "cuda",
+  "input_resize": [
+    32,
+    32
+  ],
+  "prediction": "shark",
+  "confidence": 0.4141501784324646,
+  "topk": [
+    {
+      "class": "shark",
+      "confidence": 0.4141501784324646,
+      "class_index": 73
+    },
+    {
+      "class": "man",
+      "confidence": 0.16991747915744781,
+      "class_index": 46
+    },
+    {
+      "class": "seal",
+      "confidence": 0.043396834284067154,
+      "class_index": 72
+    },
+    {
+      "class": "cattle",
+      "confidence": 0.030232302844524384,
+      "class_index": 19
+    },
+    {
+      "class": "chimpanzee",
+      "confidence": 0.029409045353531837,
+      "class_index": 21
+    }
+  ],
+  "warning": "Confidence is softmax probability within the 100 CIFAR-100 classes, not an open-set confidence guarantee.",
+  "visualization": "D:\\bishe\\artifacts\\predictions\\屏幕截图 2026-12-21 183513_prediction.png"
+}
