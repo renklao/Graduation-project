@@ -2,6 +2,7 @@
 conda run -n bishe --no-capture-output python predict_image.py --serve
 # 自动开浏览器；Ctrl+C 停止
 # 可选：--port 9000、--no-open（不自动开浏览器）
+# 服务跑在 http://127.0.0.1:8765/
 """
 
 """选择一张图片，用 CIFAR-100 最佳分类器预测并生成可视化结果。"""

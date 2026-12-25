@@ -1,0 +1,30 @@
+6
+交无噪分类与重构基线、三种噪声的对照结果、权衡曲线及固定样本的重构图。图表
+应能追溯到相应的模型版本、噪声强度、随机种子和运行记录。
+最终说明哪些配置在准确率损失约束下仍能降低重构相似度，以及这种变化在匹
+配条件下能否保持。若没有配置同时满足两项要求，也将报告实际观测范围和限制。
+结论仅适用于本次 ImageNet-1K 样本划分、ResNet-18 切分位置和单次特征观测条
+件。同一图片经多次独立发送后的风险不在本次评价范围内。
+五、论文进度安排
+2026.12.01–12.15 熟悉深度神经网络、图像分类模型和 PyTorch。
+2026.12.16–12.31 阅读特征加噪、隐私保护与图像重构文献。
+2027.01.01–01.15 确定研究方案，核对数据使用条件，完成开题报告。
+2027.01.16–01.31 划分图像子集，加载预训练权重，核验切分结果。
+2027.02.01–02.15 开展小规模预实验，完成特征缓存和三种加噪方法。
+2027.02.16–02.28 拟合无噪重构器，测定分类和重构基线。
+2027.03.01–03.15 在调参集上比较各档位，开展匹配条件对照。
+2027.03.16–03.31 分析准确率与 SSIM，确定候选配置，完成中期检查。
+2027.04.01–04.15 在最终评价集上复核结果，测量加噪开销。
+2027.04.16–04.30 完成主要实验，整理图表，撰写论文初稿。
+2027.05.01–05.20 修改论文，按要求完成查重与格式检查。
+2027.05.21–06.15 准备答辩材料及演示，答辩并完成最终修改。
+六、参考文献
+[1] HE K, ZHANG X, REN S, et al. Deep residual learning for image recognition[C]//CVPR. 
+2016: 770-778.
+[2] WANG Z, BOVIK A C, SHEIKH H R, et al. Image quality assessment: From error 
+visibility to structural similarity[J]. IEEE Transactions on Image Processing, 2004, 
+13(4): 600-612.
+[3] HE Z, ZHANG T, LEE R B. Model inversion attacks against collaborative 
+inference[C]//ACSAC. 2019: 148-162.
+[4] MIRESHGHALLAH F, TARAM M, RAMRAKHYANI P, et al. Shredder: Learning 
+noise distributions to protect inference privacy[C]//ASPLOS. 2020: 3-18.

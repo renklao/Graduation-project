@@ -1,95 +1,131 @@
-# 边云协同图像分类：环境与 CIFAR-100
+# 边云协同图像分类：ImageNet-1K预训练ResNet-18方案
 
-本项目使用 `D:\Conda\envs\bishe\python.exe`。前两阶段已经完成，无需重新安装或下载。第三阶段在同一个环境中训练并验证 ResNet-18。
+当前主方案使用 torchvision 官方 `ResNet18_Weights.IMAGENET1K_V1`，不再训练分类器。分类模型冻结，在 `layer2` 输出处分为边缘端和云端；研究代码对中间特征加入逐元素高斯、逐元素拉普拉斯和通道共享高斯噪声，并比较Top-1准确率。CIFAR-100旧脚本与历史产物仍保留，避免丢失已有实验；当前ImageNet入口以本文件为准。
 
-## 在 Windows 终端复查
+## 实验边界
+
+- 模型：torchvision ResNet-18，ImageNet-1K V1官方权重，1000类。
+- 预处理：直接使用对应权重对象的 `weights.transforms()`，不自行重复归一化。
+- 切分：标准ResNet-18的 `layer2`，224×224预处理下特征为 `[N, 128, 28, 28]`，FP32单样本约392 KiB。程序会在启动时检查切分模型与完整模型logits一致。
+- 噪声：`gaussian`、`laplace`、`channel_gaussian`；标准差按 `sigma = alpha * s`，其中`s`仅由独立拟合集特征估计。通道级噪声在每个样本的每个通道内共享空间噪声，不跨样本共享。
+- 预训练权重下载：第一次调用模型时，torchvision会下载约45 MB权重；需要可访问PyTorch模型权重源，或预先将对应权重放入torch hub缓存。
+- ImageNet数据集不随项目提供，也不会由脚本自动下载。请遵循数据集访问/许可要求，自行准备有标签的ImageNet-1K数据。模型推理只需要图片；论文准确率评价需要标签，重构评价还需要原图与特征配对。
+
+## 数据目录
+
+评价脚本使用 `torchvision.datasets.ImageFolder`。训练/拟合集与评价集必须分开，建议使用官方训练目录估计特征尺度，官方验证目录做独立评价。两边需要是1000个类别目录，类别目录名为官方WordNet synset ID（例如 `n01440764`）；ImageFolder按类别目录名排序建立标签映射。
+
+```text
+data/imagenet/
+├── train/
+│   ├── n01440764/*.JPEG
+│   ├── n01443537/*.JPEG
+│   └── ... 共1000个类别目录
+└── val/
+    ├── n01440764/*.JPEG
+    ├── n01443537/*.JPEG
+    └── ... 共1000个类别目录
+```
+
+如果手头的官方验证图片是平铺文件、没有类别目录，先按官方标注整理成上述结构；**不要把无标签测试图片的预测结果冒充准确率**。类别编号必须与ImageNet-1K synset顺序一致。建议正式实验前用少量人工核对的图片验证目录映射。
+
+## 环境
+
+项目原有 `bishe` 环境与依赖文件保留。先检查：
 
 ```powershell
 Set-Location D:\bishe
-conda run -n bishe --no-capture-output python prepare_data.py
+conda run -n bishe --no-capture-output python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__, torch.cuda.is_available())"
 ```
 
-也可在 Anaconda Prompt 中 `conda activate bishe` 后进入项目目录，运行 `python prepare_data.py`。在 IDE 中请选 `bishe` 的解释器，而非 base。
+如当前环境无法启动或导入PyTorch，先修复原环境；不要直接覆盖/重建环境，以免影响已有权重和实验记录。
 
-- `artifacts/check.json`：实际运行环境、各视图样本数、RGB 统计量与测试结果。
-- `artifacts/fit_samples.png`：前 16 个拟合样本，按最邻近方式放大用于查看。
-- `data/split.json`：固定的官方训练集下标（从 0 开始）、类别名称、随机种子、均值与标准差。后续实验请保留同一份划分。重复运行会核对现有记录，遇到不一致会中止。
-- `data/cifar-100-python/`：官方格式数据。`data/cifar-100-python.tar.gz` 是本地缓存，已核对 torchvision 的 MD5 `eb9058c3a382ffc7106e4002c42a8d85`。本次下载来源为 `https://dataset.bj.bcebos.com/cifar/cifar-100-python.tar.gz`。已有数据优先本地复用；若解压数据和缓存同时缺失，准备脚本会尝试 torchvision 默认下载源。
-
-## 数据接口
-
-```python
-import torch
-from cifar_data import SEED, make_loaders, to_rgb
-
-if __name__ == '__main__':
-    torch.manual_seed(SEED)  # 固定主进程随机增强；划分种子始终为 42
-    loaders = make_loaders(batch_size=128, num_workers=0)
-    x, y = next(iter(loaders['train']))
-    print(x.shape, y.shape)  # [128, 3, 32, 32], [128]
-    x_fit, y_fit = next(iter(loaders['fit']))
-    original = to_rgb(x_fit)  # [0, 1]；与拟合特征按顺序配对
-```
-
-| 入口 | 图片数 | 用途与预处理 |
-| --- | ---: | --- |
-| `train` | 45,000 | 分类训练；随机打乱、补边 4 像素后随机裁剪为 32×32、随机水平翻转 |
-| `fit` | 45,000 | 与 train 是同一批样本，不重复计数；无增强，按编号提取特征 |
-| `val` | 5,000 | 无增强；选择配置及验证 |
-| `test` | 10,000 | 官方测试集，无增强；仅 `make_loaders(include_test=True)` 时加载，用于最终评估 |
-
-官方训练集按类别分层，每类 450 张拟合、50 张验证。所有入口采用同一组 RGB 均值与总体标准差，只从未增强的拟合集计算。输入保持 32×32、float32，标签为 0–99 的 int64 细类编号。最后一批不丢弃，代码应使用实际批量大小。`num_workers=0` 适合 Windows 调试。若改为多进程，请保留上述入口保护。
-
-验收会核对数据完整性、每类数量、划分互斥及覆盖、每个入口的首批数据、拟合集首批反归一化后的像素和标签，以及训练批次的 CUDA 卷积与反向传播。测试集只做格式与加载检查，不用于调参或训练。
-
-## 第三阶段：训练与验证分类器
-
-已训练的模型可以直接加载，不需要再训练。`classifier.py` 使用 CIFAR 专用 ResNet-18：首层 3×3、步长 1 卷积，取消最大池化，输出 100 类。32×32 输入在 `layer2` 的输出为 `[N, 128, 16, 16]`。单样本 FP32 特征为128 KiB；
-
-```python
-import torch
-from classifier import load_classifier
-from cifar_data import make_loaders
-
-model = load_classifier(device='cuda')  # 默认加载 best.pt，处于 eval 模式
-images, labels = next(iter(make_loaders()['val']))
-with torch.inference_mode():
-    logits = model(images.cuda())
-    predictions = logits.argmax(dim=1)
-```
-
-在 `D:\bishe` 下使用 PowerShell：
+## 单张图片分类
 
 ```powershell
-# 使用原始 val DataLoader 重新评估当前最佳权重，并生成曲线（不会训练）
-conda run -n bishe --no-capture-output python evaluate.py
-
-# 从头开启新一轮实验时指定单独目录；不会覆盖当前最优模型
-conda run -n bishe --no-capture-output python train.py --out artifacts/resnet18_cifar_run02
-# 若中断，用相同配置续训
-conda run -n bishe --no-capture-output python train.py --out artifacts/resnet18_cifar_run02 --resume
-# 新实验完成后独立复核
-conda run -n bishe --no-capture-output python evaluate.py --out artifacts/resnet18_cifar_run02```
-
-- `train.py` 默认从头训练 200 轮，批量 128，随机种子 42，交叉熵损失，SGD（Nesterov 动量 0.9、权重衰减 0.0005）。前 5 轮线性预热至 0.1，此后余弦下降到 0.001。训练使用 BF16 混合精度（硬件支持时），验证使用 FP32。不会加载预训练权重，不使用测试集。
-- 复用 `split.json` 和第二阶段的数据集，在 GPU 缓存原始训练图像，按批实现相同的补零随机裁剪、水平翻转和归一化。每轮随机种子为 `seed + epoch`，按样本数加权汇总，包含尾批。续训恢复参数、动量和训练历史，按轮次确定学习率与随机序列；不保证不同硬件间逐位一致。`--stop-after 1` 可用于只先跑第 1 轮而不改变总计划。
-- `artifacts/resnet18_cifar/best.pt`：CIFAR 优化版验证 Top-1 最高的模型（78.98%，第180轮），若并列取最早轮次；`last.pt`：第200轮完整模型、优化器和历史，仅用于恢复。`validation.json` 记录独立复核结果，`curves.png` 是优化版训练曲线。`config.json` 记录运行参数，`history.csv` 按轮记录训练、验证、学习率及耗时，Top-1 单位为百分比。训练指标在随机增强和参数更新过程中累计，不等同于固定权重下测得的拟合准确率。
-- `evaluate.py` 复核最佳权重与记录一致性，并使用第二阶段未增强的完整验证集重新计算准确率和损失，结果写入 `validation.json`。`curves.png` 为两张训练曲线，中文字体使用本机 Windows 的微软雅黑。此处准确率仅为验证结果，不能代替后续测试集结果。
-
-
-
-
-
-## 单张图片分类可视化
-
-在 `bishe` 环境从 PowerShell 运行：
-
-```powershell
-# 弹出窗口手动选择图片
-conda run -n bishe --no-capture-output python predict_image.py
-
-# 或直接指定路径
-conda run -n bishe --no-capture-output python predict_image.py --image "C:\Users\31293\Pictures\your-image.jpg"
+conda run -n bishe --no-capture-output python predict_imagenet.py "C:\path\to\photo.jpg" --topk 5
 ```
 
-结果写入 `artifacts/predictions/`，每张图会生成包含原图、Top-1、Top-5候选及 softmax 分数的 PNG，以及相应 JSON。模型是 CIFAR-100 分类器，只能在其100个类别中选择；建议用 CIFAR-100 风格的32×32小图观察演示，不要把任意互联网图片上的高 softmax 分数解读为可靠判断。输入会直接缩放为32×32，长宽比不一致的图像会变形；展示面板仍保留原图比例。
+输出是ImageNet的1000类Top-k预测。softmax分数是模型分数，不应直接解释为校准后的真实概率。
+
+## 分类效用加噪实验
+
+先用较小子集验证流程；正式结果应使用预先固定、互不重叠的拟合集和独立评价集。
+
+```powershell
+conda run -n bishe --no-capture-output python evaluate_imagenet.py `
+  --calibration data/imagenet/train `
+  --evaluation data/imagenet/val `
+  --calibration-limit 1000 `
+  --evaluation-limit 1000 `
+  --batch-size 16 `
+  --workers 0 `
+  --out artifacts/imagenet/pilot_classification.csv
+```
+
+通过预实验后，再按固定的样本清单扩大到正式规模，例如：
+
+```powershell
+conda run -n bishe --no-capture-output python evaluate_imagenet.py `
+  --calibration data/imagenet/train `
+  --evaluation data/imagenet/val `
+  --calibration-limit 5000 `
+  --evaluation-limit 10000 `
+  --batch-size 16 `
+  --workers 0 `
+  --out artifacts/imagenet/classification.csv
+```
+
+默认比较alpha `0.05, 0.1, 0.2, 0.4, 0.8`，每种噪声三个随机种子。`--evaluation-limit` 当前取目录排序后的前N张，用于预实验；论文正式评价前应产生并保存固定随机、按类别分层的样本清单，不宜直接拿前N张作为代表性测试集。
+
+产物：
+
+- `classification.csv`：clean基线及各噪声、强度、种子的分类准确率。
+- 同名 `.json`：权重版本、预处理、切分一致性检查、特征尺度及样本数。
+
+## 重构隐私实验
+
+`imagenet_reconstruction.py` 使用固定的官方分类器提取layer2特征，训练轻量解码器；训练目标是权重预处理后的224×224中心裁剪图（反归一化到[0,1]），因此报告中应明确SSIM比较的是模型实际看到的预处理视图，而非原始文件的完整尺寸。
+
+先从 `classification.json` 读取 `feature_std_from_calibration`，把实际数值传给 `--feature-std`。以下 `<S>` 是占位符，不可原样输入。先用100–1000张、少量epoch做可行性试验：
+
+```powershell
+# 无噪声基线解码器
+conda run -n bishe --no-capture-output python imagenet_reconstruction.py train `
+  --data data/imagenet/train --noise clean --alpha 0 --feature-std <S> `
+  --limit 1000 --batch-size 4 --epochs 2 `
+  --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
+
+# 无噪声基线重构质量
+conda run -n bishe --no-capture-output python imagenet_reconstruction.py evaluate `
+  --data data/imagenet/val --noise clean --alpha 0 --feature-std <S> `
+  --limit 1000 --batch-size 4 `
+  --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
+
+# 同一个无噪声解码器在加噪特征上评估（噪声不匹配条件）
+conda run -n bishe --no-capture-output python imagenet_reconstruction.py evaluate `
+  --data data/imagenet/val --noise gaussian --alpha 0.2 --feature-std <S> `
+  --limit 1000 --batch-size 4 `
+  --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
+
+# 训练匹配条件解码器，再用独立验证数据评估（噪声匹配条件）
+conda run -n bishe --no-capture-output python imagenet_reconstruction.py train `
+  --data data/imagenet/train --noise gaussian --alpha 0.2 --feature-std <S> `
+  --limit 1000 --batch-size 4 --epochs 2 `
+  --checkpoint artifacts/imagenet/reconstruction/decoder_gaussian_a020.pt
+conda run -n bishe --no-capture-output python imagenet_reconstruction.py evaluate `
+  --data data/imagenet/val --noise gaussian --alpha 0.2 --feature-std <S> `
+  --limit 1000 --batch-size 4 `
+  --checkpoint artifacts/imagenet/reconstruction/decoder_gaussian_a020.pt
+```
+
+正式实验必须使用不重叠的训练/评价图片、固定样本清单和固定训练预算；匹配与非匹配解码器需保持训练样本量、模型容量和轮数一致。正式数据规模与轮数先依据试运行时长、显存和无噪声SSIM基线确定。脚本会写平均SSIM、PSNR及固定顺序的重构示例。
+## 文件说明
+
+- `imagenet_model.py`：官方预训练权重、边端/云端模块、切分一致性测试。
+- `imagenet_noise.py`：三种特征扰动及可复现随机数生成。
+- `predict_imagenet.py`：单张图Top-k预测。
+- `evaluate_imagenet.py`：尺度拟合、基线和噪声分类效用评价。
+- `imagenet_reconstruction.py`：无噪/匹配噪声解码器训练、匹配/不匹配重构评价与SSIM/PSNR。
+- `classifier.py`、`cifar_data.py`、`train.py`、`evaluate.py`、`predict_image.py`：旧CIFAR-100阶段代码，暂保留作历史参考，不属于新的ImageNet主入口。
+
