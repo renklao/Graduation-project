@@ -1,8 +1,0 @@
-from docx.opc.constants import RELATIONSHIP_TYPE as RT
-tr=pp[31].getparent().getparent()
-for h in tr.xpath('./w:trPr/w:trHeight'):h.getparent().remove(h)
-ref.runs[0].text='[24] PyTorch. ResNet-18: TorchVision documentation[EB/OL]. [2026-12-25].'
-ref.runs[0].add_break();url='https://docs.pytorch.org/vision/stable/models/generated/torchvision.models.resnet18.html'
-h=OxmlElement('w:hyperlink');h.set(qn('r:id'),d.part.relate_to(url,RT.HYPERLINK,is_external=True));r=ref.add_run(url);r.font.name='Times New Roman';r.font.size=Pt(10.5);h.append(r._r);ref._p.append(h)
-replace(63,'在调参集上先筛选准确率下降不超过 2 个百分点的配置，再分别比较匹配和不匹配条件下的 SSIM、随机波动及耗时。选定配置后，在最终评价集上复核。若损失超过上限，则如实报告，不再调整参数。')
-replace(48,['（一）建立分类基线并固定切分。选用 ResNet-18[1]，通过 TorchVision 加载官方预训练权重 ResNet18_Weights.IMAGENET1K_V1[24]。','保留原有的 1000 类分类头，冻结全部分类参数，不重新训练或微调分类器。','记录 PyTorch 和 TorchVision 版本，分类器始终在推理模式下运行。'])

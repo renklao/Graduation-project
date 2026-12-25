@@ -1,58 +1,27 @@
-"""用官方预训练ResNet-18评估ImageNet子集的基线与特征加噪分类效用。
-
-数据目录按torchvision ImageFolder组织：
-  data/imagenet/train/<wnid>/*.JPEG
-  data/imagenet/val/<wnid>/*.JPEG
-类别目录名按官方WordNet ID排序，需覆盖相同的1000类。
-"""
+"""用官方预训练ResNet-18评估Tiny ImageNet-200及中间特征加噪效用。"""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import random
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader, Subset
-from torchvision.datasets import ImageFolder
+from torch.utils.data import DataLoader
 
 from imagenet_model import ARCH, WEIGHTS, check_split_equivalence, load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
+from tiny_imagenet_data import make_tiny_dataset
 
 ROOT = Path(__file__).resolve().parent
-
-
-def imagefolder(path: Path, transform, limit: int | None, seed: int):
-    dataset = ImageFolder(path, transform=transform)
-    if len(dataset.classes) != 1000:
-        raise ValueError(f"{path}: 需要1000个ImageNet synset类别目录，发现{len(dataset.classes)}类")
-    if limit is not None and limit < len(dataset):
-        # 固定随机、按类别均衡抽样，避免“前N张”几乎都来自少数几个类别。
-        by_class: dict[int, list[int]] = {}
-        for index, target in enumerate(dataset.targets):
-            by_class.setdefault(target, []).append(index)
-        rng = random.Random(seed)
-        selected: list[int] = []
-        base, extra = divmod(limit, len(dataset.classes))
-        for class_id in range(len(dataset.classes)):
-            candidates = by_class.get(class_id, [])
-            quota = min(len(candidates), base + int(class_id < extra))
-            selected.extend(rng.sample(candidates, quota))
-        if len(selected) < limit:
-            selected_set = set(selected)
-            remaining = [i for i in range(len(dataset)) if i not in selected_set]
-            selected.extend(rng.sample(remaining, min(limit - len(selected), len(remaining))))
-        dataset = Subset(dataset, sorted(selected))
-    return dataset
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibration", type=Path, required=True,
-                        help="用于估计layer2特征全局标准差的独立拟合集目录")
+                        help="Tiny ImageNet train目录，用于估计layer2特征尺度")
     parser.add_argument("--evaluation", type=Path, required=True,
-                        help="用于最终分类评价的ImageFolder目录")
+                        help="Tiny ImageNet val目录，用于独立分类评价")
     parser.add_argument("--calibration-limit", type=int, default=5000)
     parser.add_argument("--evaluation-limit", type=int, default=10000)
     parser.add_argument("--batch-size", type=int, default=32)
@@ -64,29 +33,25 @@ def main() -> None:
     args = parser.parse_args()
     if args.calibration_limit <= 0 or args.evaluation_limit <= 0 or args.batch_size <= 0:
         raise ValueError("样本数和batch-size必须是正整数")
-
-    calibration_root = args.calibration.resolve()
-    evaluation_root = args.evaluation.resolve()
-    if (calibration_root == evaluation_root
-            or calibration_root in evaluation_root.parents
-            or evaluation_root in calibration_root.parents):
-        raise ValueError("calibration与evaluation必须使用互不重叠的独立数据目录")
+    calibration_root, evaluation_root = args.calibration.resolve(), args.evaluation.resolve()
+    if calibration_root == evaluation_root or calibration_root in evaluation_root.parents or evaluation_root in calibration_root.parents:
+        raise ValueError("calibration与evaluation必须使用不重叠的Tiny ImageNet train/val目录")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = load_split_classifier(device)
-    preprocess = split.preprocess
-    calibration = imagefolder(args.calibration, preprocess, args.calibration_limit, args.sample_seed)
-    evaluation = imagefolder(args.evaluation, preprocess, args.evaluation_limit, args.sample_seed + 1)
-    cal_classes = calibration.dataset.classes if isinstance(calibration, Subset) else calibration.classes
-    eval_classes = evaluation.dataset.classes if isinstance(evaluation, Subset) else evaluation.classes
-    if cal_classes != eval_classes:
-        raise ValueError("拟合集与评价集的ImageNet synset类别映射不一致")
+    calibration = make_tiny_dataset(args.calibration, split.preprocess, split.categories,
+                                    args.calibration_limit, args.sample_seed)
+    evaluation = make_tiny_dataset(args.evaluation, split.preprocess, split.categories,
+                                   args.evaluation_limit, args.sample_seed + 1)
+    cal_base = calibration.dataset if hasattr(calibration, "dataset") else calibration
+    eval_base = evaluation.dataset if hasattr(evaluation, "dataset") else evaluation
+    if cal_base.class_ids != eval_base.class_ids:
+        raise ValueError("拟合集与评价集的Tiny ImageNet类别及ImageNet-1K标签映射不一致")
     calib_loader = DataLoader(calibration, batch_size=args.batch_size, shuffle=False,
                               num_workers=args.workers, pin_memory=device.type == "cuda")
     eval_loader = DataLoader(evaluation, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.workers, pin_memory=device.type == "cuda")
 
-    # 只用独立拟合集估计噪声尺度，避免用最终评价集定标。
     total, sum_x, sum_x2 = 0, 0.0, 0.0
     with torch.inference_mode():
         for images, _ in calib_loader:
@@ -98,10 +63,10 @@ def main() -> None:
 
     first_images, _ = next(iter(eval_loader))
     split_check = check_split_equivalence(split, first_images.to(device))
-    rows: list[dict] = []
     conditions = [("clean", 0.0, None)]
     conditions.extend((kind, alpha, seed) for kind in NOISE_TYPES
                       for alpha in args.alphas for seed in args.seeds)
+    rows: list[dict] = []
     for noise_type, alpha, seed in conditions:
         correct, count = 0, 0
         generator = make_generator(device, seed) if seed is not None else None
@@ -119,6 +84,7 @@ def main() -> None:
         row = {
             "architecture": ARCH,
             "weights": "IMAGENET1K_V1",
+            "dataset": "Tiny ImageNet-200",
             "noise_type": noise_type,
             "alpha": alpha,
             "seed": seed if seed is not None else "",
@@ -140,6 +106,10 @@ def main() -> None:
         "architecture": ARCH,
         "weights": "IMAGENET1K_V1",
         "weights_url": WEIGHTS.url,
+        "dataset": "Tiny ImageNet-200",
+        "num_dataset_classes": 200,
+        "classifier_output_classes": 1000,
+        "wnid_to_imagenet1k": {wnid: index for wnid, index in zip(cal_base.wnids, cal_base.class_ids)},
         "preprocessing": "torchvision ResNet18_Weights.IMAGENET1K_V1.transforms()",
         "split_layer": "layer2",
         "feature_shape_per_image": list(split_check["feature_shape"][1:]),
@@ -147,7 +117,6 @@ def main() -> None:
         "feature_std_from_calibration": feature_std,
         "calibration_samples": len(calibration),
         "evaluation_samples": len(evaluation),
-        "num_classes": 1000,
         "sample_seed": args.sample_seed,
         "test_split_used_for_selection": False,
     }

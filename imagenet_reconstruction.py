@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
-from evaluate_imagenet import imagefolder
+from tiny_imagenet_data import make_tiny_dataset
 from imagenet_model import load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
 
@@ -65,7 +65,7 @@ def batch_ssim(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 def make_loader(path: Path, transform, limit: int, seed: int, batch_size: int, workers: int,
                 shuffle: bool):
-    dataset = imagefolder(path, transform, limit, seed)
+    dataset = make_tiny_dataset(path, transform, split.categories, limit, seed)
     loader_generator = torch.Generator().manual_seed(seed)
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
                       pin_memory=torch.cuda.is_available(), drop_last=False,
@@ -179,5 +179,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
