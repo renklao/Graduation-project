@@ -1,6 +1,7 @@
 """Tiny ImageNet-200读取及其标签到ImageNet-1K预训练输出的严格映射。"""
 from __future__ import annotations
 
+import json
 import random
 import re
 import unicodedata
@@ -8,6 +9,20 @@ from pathlib import Path
 
 from PIL import Image
 from torch.utils.data import Dataset, Subset
+
+# ILSVRC2012 官方 WNID -> 1000类索引（与 torchvision 权重 meta["categories"] 顺序一致）。
+# 名称字符串匹配无法区分大小写不同但归一化后同名的类别（如 Cardigan 犬种 / cardigan 毛衣），
+# 因此优先使用官方 WNID 索引，避免算出错的准确率。
+IMAGENET_CLASS_INDEX = Path(__file__).resolve().parent / "imagenet_class_index.json"
+
+
+def _official_wnid_index() -> dict[str, int] | None:
+    if not IMAGENET_CLASS_INDEX.is_file():
+        return None
+    data = json.loads(IMAGENET_CLASS_INDEX.read_text(encoding="utf-8"))
+    if len(data) != 1000:
+        raise ValueError(f"官方WNID索引应有1000条，实际 {len(data)} 条")
+    return {value[0]: int(key) for key, value in data.items()}
 
 
 def _norm(text: str) -> str:
@@ -30,6 +45,14 @@ def map_wnids_to_imagenet1k(dataset_root: Path, categories: list[str]) -> dict[s
     if len(wnids) != 200 or any(wnid not in words for wnid in wnids):
         raise ValueError("Tiny ImageNet元数据不完整：预期200个wnid及对应words.txt名称")
 
+    official = _official_wnid_index()
+    if official is not None:
+        missing_wnid = [wnid for wnid in wnids if wnid not in official]
+        if missing_wnid:
+            raise ValueError(f"官方WNID索引未覆盖以下Tiny类别：{missing_wnid[:12]}")
+        return {wnid: official[wnid] for wnid in wnids}
+
+    # 无官方WNID索引时回退到名称精确匹配（存在同名歧义风险）。
     # torchvision类别名称由官方权重元数据给出。将每条类别及其逗号分隔别名建索引。
     name_to_indices: dict[str, set[int]] = {}
     for index, category in enumerate(categories):
