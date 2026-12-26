@@ -54,3 +54,24 @@ def make_generator(device: torch.device | str, seed: int) -> torch.Generator:
     generator = torch.Generator(device=device)
     generator.manual_seed(seed)
     return generator
+
+
+def estimate_feature_std(edge: torch.nn.Module, loader, device: torch.device | str) -> dict:
+    """在独立定标集上估计中间特征的全局标准差，即 sigma = alpha * s 中的 s。
+
+    所有元素作为一个总体计算，不逐通道也不逐样本；用 sum 与 sum_sq 累加，
+    避免把整个定标集的特征张量常驻内存。供第五阶段校准与分类效用实验共用，
+    保证两者的尺度口径完全一致。
+    """
+    total, sum_x, sum_x2 = 0, 0.0, 0.0
+    with torch.inference_mode():
+        for images, _ in loader:
+            features = edge(images.to(device, non_blocking=True))
+            total += features.numel()
+            sum_x += features.double().sum().item()
+            sum_x2 += features.double().square().sum().item()
+    if total == 0:
+        raise ValueError("定标集为空，无法估计特征尺度")
+    mean = sum_x / total
+    std = max((sum_x2 / total - mean ** 2) ** 0.5, 1e-12)
+    return {"feature_std": std, "feature_mean": mean, "feature_elements": total}

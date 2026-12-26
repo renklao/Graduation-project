@@ -1,0 +1,8 @@
+﻿architecture,weights,dataset,noise_type,alpha,seed,feature_std,accuracy,correct,count,device
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,clean,0.0,,0.2682366533309045,0.225,225,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,gaussian,0.05,11,0.2682366533309045,0.221,221,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,gaussian,0.2,11,0.2682366533309045,0.222,222,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,laplace,0.05,11,0.2682366533309045,0.225,225,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,laplace,0.2,11,0.2682366533309045,0.221,221,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,channel_gaussian,0.05,11,0.2682366533309045,0.228,228,1000,NVIDIA GeForce RTX 4060 Laptop GPU
+torchvision-resnet18-imagenet1k-v1,IMAGENET1K_V1,Tiny ImageNet-200,channel_gaussian,0.2,11,0.2682366533309045,0.185,185,1000,NVIDIA GeForce RTX 4060 Laptop GPU

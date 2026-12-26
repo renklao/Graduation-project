@@ -62,7 +62,17 @@ python predict_imagenet.py --serve --port 8000
 
 浏览器打开 `http://127.0.0.1:8000/`。支持图片拖拽/粘贴上传、切换三种噪声及 α/随机种子、对比clean与加噪后的Top-k、查看layer2中间特征伪彩热力图与传输量（FP32单样本392 KiB）。服务默认绑定 `127.0.0.1`，`--no-browser` 可禁止自动打开浏览器。
 
-噪声强度遵循 `sigma = alpha * s`。若 `artifacts/` 下已有 `pilot_classification.json`，页面自动读取 `feature_std_from_calibration` 作为 `s` 默认值并标注「来自拟合集」；否则使用默认值1.0并标注「未拟合 · 默认值」。**该默认值仅供交互演示，不能作为正式实验的噪声强度依据。**
+噪声强度遵循 `sigma = alpha * s`。若 `artifacts/` 下已有 `feature_std.json` 或 `pilot_classification.json`，页面自动读取 `feature_std_from_calibration` 作为 `s` 默认值并标注「来自拟合集」；否则使用默认值1.0并标注「未拟合 · 默认值」。**该默认值仅供交互演示，不能作为正式实验的噪声强度依据。**
+
+## 第五阶段：固定噪声尺度
+
+```powershell
+python -u calibrate_feature_std.py
+```
+
+默认在 Tiny train 上按类均衡抽 5000 张（`--sample-seed 42`），提取 layer2 特征 `[N,128,28,28]`，把全部元素作为一个总体计算全局标准差 `s`，写入 `artifacts/imagenet/feature_std.json`。JSON 同时记录抽样配置、200→1000 类映射、切分一致性检查、特征均值与元素总数，以及 `sigma = alpha * s` 在各 α 档位下的实际数值（`sigma_at_alpha`）。脚本拒绝传入 val 目录，验证集不参与定标。
+
+`s` 是三组噪声共用的单标量，拉普拉斯尺度取 `sigma / sqrt(2)`。`evaluate_imagenet.py`、重构实验与交互页面共用同一尺度口径；页面会自动读取该 JSON 并标注「来自拟合集」。
 
 ## 小规模分类与噪声测试
 
@@ -74,7 +84,7 @@ Tiny train用于估计特征尺度，Tiny val用于评价；各自按固定随�
 
 ## 重构隐私预实验
 
-从 `artifacts/imagenet/pilot_classification.json` 读取 `feature_std_from_calibration`，将其实际数值替换下面的 `<S>`（不要原样输入）：
+从 `artifacts/imagenet/feature_std.json`（或 `pilot_classification.json`）读取 `feature_std_from_calibration`，将其实际数值替换下面的 `<S>`（不要原样输入）：
 
 ```powershell
 python imagenet_reconstruction.py train --data data/imagenet/tiny-imagenet-200/train --noise clean --alpha 0 --feature-std <S> --limit 1000 --batch-size 2 --epochs 2 --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
@@ -90,5 +100,6 @@ python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-20
 - `imagenet_model.py`：官方权重加载及边云切分。
 - `imagenet_noise.py`：三种特征扰动。
 - `predict_imagenet.py`：单张图片预测（CLI），以及 `--serve` 交互式演示页面。
+- `calibrate_feature_std.py`：第五阶段训练子集特征尺度校准，固定噪声尺度与配置。
 - `evaluate_imagenet.py`：分类基线与加噪效用实验。
 - `imagenet_reconstruction.py`：重构器训练与SSIM/PSNR评价。

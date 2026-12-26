@@ -63,9 +63,9 @@ def batch_ssim(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return score.flatten(1).mean(1)
 
 
-def make_loader(path: Path, transform, limit: int, seed: int, batch_size: int, workers: int,
-                shuffle: bool):
-    dataset = make_tiny_dataset(path, transform, split.categories, limit, seed)
+def make_loader(path: Path, transform, categories: list[str], limit: int, seed: int,
+                batch_size: int, workers: int, shuffle: bool):
+    dataset = make_tiny_dataset(path, transform, categories, limit, seed)
     loader_generator = torch.Generator().manual_seed(seed)
     return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
                       pin_memory=torch.cuda.is_available(), drop_last=False,
@@ -101,7 +101,7 @@ def main() -> None:
         torch.cuda.manual_seed_all(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = load_split_classifier(device)
-    loader = make_loader(args.data, split.preprocess, args.limit, args.seed,
+    loader = make_loader(args.data, split.preprocess, split.categories, args.limit, args.seed,
                          args.batch_size, args.workers, args.mode == "train")
     decoder = FeatureDecoder().to(device)
     checkpoint_meta = {
@@ -119,7 +119,8 @@ def main() -> None:
             for images, _ in loader:
                 images = images.to(device, non_blocking=True)
                 target = to_rgb(images)
-                with torch.inference_mode():
+                # 训练时解码器需要梯度，边端特征只能用 no_grad 而非 inference_mode。
+                with torch.no_grad():
                     features = split.edge(images)
                 if args.noise != "clean":
                     features = add_feature_noise(features, args.noise, args.alpha,

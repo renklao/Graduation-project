@@ -10,7 +10,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from imagenet_model import ARCH, WEIGHTS, check_split_equivalence, load_split_classifier
-from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
+from imagenet_noise import NOISE_TYPES, add_feature_noise, estimate_feature_std, make_generator
 from tiny_imagenet_data import make_tiny_dataset
 
 ROOT = Path(__file__).resolve().parent
@@ -52,14 +52,7 @@ def main() -> None:
     eval_loader = DataLoader(evaluation, batch_size=args.batch_size, shuffle=False,
                              num_workers=args.workers, pin_memory=device.type == "cuda")
 
-    total, sum_x, sum_x2 = 0, 0.0, 0.0
-    with torch.inference_mode():
-        for images, _ in calib_loader:
-            features = split.edge(images.to(device, non_blocking=True))
-            total += features.numel()
-            sum_x += features.double().sum().item()
-            sum_x2 += features.double().square().sum().item()
-    feature_std = max((sum_x2 / total - (sum_x / total) ** 2) ** 0.5, 1e-12)
+    feature_std = estimate_feature_std(split.edge, calib_loader, device)["feature_std"]
 
     first_images, _ = next(iter(eval_loader))
     split_check = check_split_equivalence(split, first_images.to(device))
