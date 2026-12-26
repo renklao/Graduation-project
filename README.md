@@ -62,6 +62,8 @@ python predict_imagenet.py --serve --port 8000
 
 浏览器打开 `http://127.0.0.1:8000/`。支持图片拖拽/粘贴上传、切换三种噪声及 α/随机种子、对比clean与加噪后的Top-k、查看layer2中间特征伪彩热力图与传输量（FP32单样本392 KiB）。服务默认绑定 `127.0.0.1`，`--no-browser` 可禁止自动打开浏览器。
 
+页面第 06 卡片是中间特征重构的隐私侧演示：若 `artifacts/imagenet/reconstruction/decoder_clean.pt` 存在，服务会自动加载该 `FeatureDecoder-v1`，把同一批 clean 与加噪特征分别复原成图像，与模型输入视图并排显示，并给出单张图的 SSIM、PSNR 及二者相对 clean 的变化。重构器在 clean layer2 特征上训练，因此这里属于**非匹配条件**（评价侧加噪、解码器未见过噪声）；目标图是权重预处理后的 224×224 中心裁剪视图，不是 64×64 源文件。单张图指标仅供交互演示，正式结论以第九阶段的 1000 样本统计为准。权重缺失时服务照常启动，仅该卡片显示不可用提示。CLI 预测不加载解码器。
+
 噪声强度遵循 `sigma = alpha * s`。若 `artifacts/` 下已有 `feature_std.json` 或 `pilot_classification.json`，页面自动读取 `feature_std_from_calibration` 作为 `s` 默认值并标注「来自拟合集」；否则使用默认值1.0并标注「未拟合 · 默认值」。**该默认值仅供交互演示，不能作为正式实验的噪声强度依据。**
 
 ## 第五阶段：固定噪声尺度
@@ -100,6 +102,16 @@ python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-20
 ```
 
 之后使用相同训练预算训练匹配噪声解码器；无噪声解码器在加噪特征上评价为非匹配条件。验证图片不得用于训练解码器。由于输入原图只有64×64，脚本以模型预处理后的224×224视图作为重构目标，论文应说明这一点。
+
+## 非匹配噪声重构评价（第九阶段）
+
+复用第七阶段的 `decoder_clean.pt`，只在评价侧加噪，不重新训练：
+
+```powershell
+python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --seed 11 --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
+```
+
+遍历 `--noise` 三种与 `--alpha` 五档共 15 个条件。`--seed` 固定为 11：它同时决定评价集抽样与噪声随机种子，改动会换掉评价图像、破坏条件间可比性。每个条件输出 `{stem}_eval_{noise}_a{alpha}_s{seed}.json`（含 `mean_ssim`、`mean_psnr_db` 与 `evaluation_noise/alpha`）和 4 张目标图｜重构图拼接 PNG；JSON 里的 `noise`/`alpha` 来自 checkpoint 的 clean 配置，据此区分匹配与非匹配条件。
 
 ## 文件
 

@@ -1,0 +1,16 @@
+{
+  "noise": "clean",
+  "alpha": 0.0,
+  "feature_std": 0.26865,
+  "seed": 11,
+  "decoder": "FeatureDecoder-v1",
+  "split": "layer2",
+  "weights": "IMAGENET1K_V1",
+  "preprocess": "official weights.transforms()",
+  "evaluation_noise": "channel_gaussian",
+  "evaluation_alpha": 0.05,
+  "evaluation_seed": 100011,
+  "samples": 1000,
+  "mean_ssim": 0.6407960775494576,
+  "mean_psnr_db": 20.639867427825926
+}

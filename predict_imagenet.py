@@ -9,7 +9,8 @@
     python predict_imagenet.py --serve --port 8000
 
 页面围绕课题「边云协同 + 中间特征加噪」设计：可上传图片、调节噪声类型/强度、
-对比 clean 与加噪后的 Top-k 结果，并可视化 layer2 中间特征在加噪前后的变化。
+对比 clean 与加噪后的 Top-k 结果，可视化 layer2 中间特征在加噪前后的变化，
+并用第七阶段的重构器把 clean / 加噪特征复原成图像，直观看到隐私侧的变化。
 """
 from __future__ import annotations
 
@@ -30,9 +31,11 @@ from PIL import Image
 
 from imagenet_model import ARCH, EXPECTED_FEATURE_SHAPE, SPLIT_LAYER, load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
+from imagenet_reconstruction import FeatureDecoder, batch_ssim, to_rgb
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 DEFAULT_FEATURE_STD = 1.0
+DECODER_PATH = Path("artifacts") / "imagenet" / "reconstruction" / "decoder_clean.pt"
 NOISE_LABELS = {
     "clean": "无噪声 (clean 基线)",
     "gaussian": "逐元素高斯",
@@ -52,6 +55,36 @@ class InferenceEngine:
         self.split = load_split_classifier(device)
         self.categories = self.split.categories
         self.lock = threading.Lock()
+        self.decoder = None
+        self.decoder_path = None
+        self.decoder_error = None
+        self._load_decoder()
+
+    def _load_decoder(self) -> None:
+        """加载第七阶段的 clean 特征重构器；权重缺失时降级为不提供重构面板。"""
+        if not DECODER_PATH.is_file():
+            self.decoder_error = f"未找到解码器权重 {DECODER_PATH}"
+            return
+        try:
+            checkpoint = torch.load(DECODER_PATH, map_location="cpu", weights_only=True)
+            if checkpoint.get("config", {}).get("decoder") != "FeatureDecoder-v1":
+                raise ValueError("解码器权重版本不匹配")
+            decoder = FeatureDecoder().to(self.device)
+            decoder.load_state_dict(checkpoint["model"])
+            decoder.eval()
+            self.decoder = decoder
+            self.decoder_path = str(DECODER_PATH)
+        except Exception as exc:  # noqa: BLE001
+            self.decoder_error = f"解码器加载失败: {exc}"
+
+    @staticmethod
+    def _image_data_url(image: torch.Tensor) -> str:
+        """把 [3,H,W] 的 [0,1] 张量编码成 PNG dataURL。"""
+        arr = (image.clamp(0, 1).permute(1, 2, 0).float().cpu().numpy()
+               * 255).round().clip(0, 255).astype(np.uint8)
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
     def _topk(self, logits: torch.Tensor, topk: int) -> list[dict]:
         probs = logits.softmax(dim=0)
@@ -100,7 +133,7 @@ class InferenceEngine:
         img.save(buf, format="PNG")
         return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
-    def predict(self, payload: dict) -> dict:
+    def predict(self, payload: dict, want_reconstruction: bool = True) -> dict:
         noise = payload.get("noise", "clean")
         if noise not in ("clean", *NOISE_TYPES):
             raise ValueError(f"未知噪声类型 {noise!r}")
@@ -140,7 +173,31 @@ class InferenceEngine:
                 "clean": self._feature_thumbnail(f32),
                 "noisy": self._feature_thumbnail(noisy_features.float()),
             }
-        elapsed = (time.perf_counter() - started) * 1000
+            reconstruction = None
+            decode_ms = 0.0
+            if want_reconstruction and self.decoder is not None:
+                decode_started = time.perf_counter()
+                target = to_rgb(tensor)
+                clean_rec = self.decoder(f32)[0]
+                noisy_rec = self.decoder(noisy_features.float())[0]
+
+                def psnr_of(rec: torch.Tensor) -> float:
+                    mse = (target - rec.unsqueeze(0)).square().flatten(1).mean(1).clamp_min(1e-12)
+                    return float((-10 * torch.log10(mse))[0])
+
+                reconstruction = {
+                    "target": self._image_data_url(target[0]),
+                    "clean": self._image_data_url(clean_rec),
+                    "noisy": self._image_data_url(noisy_rec),
+                    "ssim_clean": float(batch_ssim(target, clean_rec.unsqueeze(0))[0]),
+                    "ssim_noisy": float(batch_ssim(target, noisy_rec.unsqueeze(0))[0]),
+                    "psnr_clean_db": psnr_of(clean_rec),
+                    "psnr_noisy_db": psnr_of(noisy_rec),
+                    "decoder": "FeatureDecoder-v1",
+                    "condition": "non_matched",
+                }
+                decode_ms = (time.perf_counter() - decode_started) * 1000
+        elapsed = (time.perf_counter() - started) * 1000 - decode_ms
 
         shape = list(features.shape)
         n_elem = int(np.prod(shape[1:]))
@@ -159,12 +216,14 @@ class InferenceEngine:
             "seed": seed,
             "topk": topk,
             "elapsed_ms": elapsed,
+            "decode_ms": decode_ms,
             "rel_feature_delta": rel_delta,
             "top1_changed": clean_top[0]["index"] != noisy_top[0]["index"],
             "top1_score_delta": noisy_top[0]["score"] - clean_top[0]["score"],
             "clean": clean_top,
             "noisy": noisy_top,
             "feature_maps": feature_maps,
+            "reconstruction": reconstruction,
         }
 
     def config(self) -> dict:
@@ -179,6 +238,9 @@ class InferenceEngine:
             "feature_kib": int(np.prod(EXPECTED_FEATURE_SHAPE)) * 4 / 1024,
             "feature_std": std,
             "feature_std_source": std_source,
+            "decoder_available": self.decoder is not None,
+            "decoder_checkpoint": self.decoder_path,
+            "decoder_error": self.decoder_error,
             "noise_types": [{"value": k, "label": v} for k, v in NOISE_LABELS.items()],
         }
 
@@ -277,7 +339,8 @@ def predict_cli(image_path: Path, topk: int) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     engine = InferenceEngine(device)
     data_url = "data:image/png;base64," + base64.b64encode(image_path.read_bytes()).decode("ascii")
-    result = engine.predict({"image": data_url, "topk": topk, "noise": "clean"})
+    result = engine.predict({"image": data_url, "topk": topk, "noise": "clean"},
+                            want_reconstruction=False)
     print(f"图片: {image_path}")
     for item in result["clean"]:
         print(f"Top-{item['rank']}: {item['label']} ({item['score']:.2%})")
@@ -495,6 +558,20 @@ select.inp{cursor:pointer;font-family:var(--sans)}
 .legend{display:flex;align-items:center;gap:9px;margin-top:14px;font:10px var(--mono);color:var(--dim)}
 .legend .ramp{height:7px;flex:1;border-radius:5px;
   background:linear-gradient(90deg,#080c26,#1c3c82,#20a0be,#6edcaa,#f5d25a,#f06e3c,#fff5dc)}
+/* ---------- reconstruction ---------- */
+.trip{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.rec{background:rgba(9,16,30,.5);border:1px solid var(--border);border-radius:13px;padding:11px;text-align:center;min-width:0}
+.rec.hot{border-color:rgba(168,120,255,.38);background:rgba(168,120,255,.06)}
+.rec img{width:100%;aspect-ratio:1;object-fit:cover;border-radius:9px;
+  border:1px solid rgba(125,155,220,.16);background:#060b18}
+.rec .cap{font-size:11px;color:var(--muted);margin-top:9px;font-weight:600}
+.rec.hot .cap{color:#cbb4ff}
+.rec .cap2{font:10px var(--mono);color:var(--dim);margin-top:3px;line-height:1.5}
+.reconbar{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
+.rnote{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);
+  font-size:10.5px;color:var(--dim);line-height:1.8}
+.rnote b{color:var(--warn);font-weight:600}
+.rnote .ok{color:var(--ok)}
 /* ---------- misc ---------- */
 .toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);opacity:0;pointer-events:none;
   background:rgba(20,28,46,.96);border:1px solid rgba(255,111,133,.45);color:#ffd9e0;
@@ -506,7 +583,7 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
   padding:3px 7px;border-radius:6px;border:1px solid var(--border)}
 @media(max-width:1080px){.grid{grid-template-columns:1fr}.col:first-child{order:0}}
 @media(max-width:640px){.wrap{padding:18px 14px 36px}h1{font-size:18px}.dual,.maps{grid-template-columns:1fr}
-  .card{padding:16px}.node{min-width:88px}}
+  .trip{grid-template-columns:1fr 1fr}.card{padding:16px}.node{min-width:88px}}
 </style>
 </head>
 <body>
@@ -619,6 +696,19 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
         </div>
         <div class="legend"><span>低激活</span><div class="ramp"></div><span>高激活</span></div>
       </section>
+
+      <section class="card">
+        <div class="card-h"><h2><span class="idx">06</span> 中间特征重构 · 隐私侧</h2><span class="hint" id="reconHint">检查解码器…</span></div>
+        <div class="trip">
+          <div class="rec"><img id="recTarget" alt="模型输入视图"><div class="cap">模型输入视图</div><div class="cap2">224×224 中心裁剪 · 反归一化</div></div>
+          <div class="rec"><img id="recClean" alt="clean 重构"><div class="cap">Clean 特征重构</div><div class="cap2" id="recCleanCap">SSIM —</div></div>
+          <div class="rec hot"><img id="recNoisy" alt="加噪特征重构"><div class="cap">加噪特征重构</div><div class="cap2" id="recNoisyCap">SSIM —</div></div>
+        </div>
+        <div class="reconbar" id="reconBar"></div>
+        <div class="rnote" id="reconNote">
+          重构器 FeatureDecoder-v1 在 clean layer2 特征上训练（第七阶段 decoder_clean.pt），本页面为 <b>非匹配条件</b>：评价侧加噪，解码器未见过噪声。目标图是权重预处理后的 <b>224×224 中心裁剪视图</b>，不是 64×64 源文件；特征由本地 split.edge 重算，用于模拟拿到中间特征的攻击者。单张图 SSIM 仅供交互演示，正式结论见第九阶段 1000 样本统计。
+        </div>
+      </section>
     </div>
   </div>
 
@@ -666,6 +756,16 @@ async function api(url, opt){
       '<span class="badge">切分 <b>'+esc(c.split_layer)+'</b></span>';
     $('archHint').textContent = c.arch;
     $('mapClean').src = PH; $('mapNoisy').src = PH;
+    ['recTarget','recClean','recNoisy'].forEach(id=>$(id).src=PH);
+    const rh=$('reconHint');
+    if(c.decoder_available){
+      rh.textContent='解码器已加载 · 非匹配条件'; rh.style.color='var(--ok)';
+      $('reconBar').innerHTML='<div class="empty" style="width:100%">上传图片并推理<br>查看特征复原效果</div>';
+    }else{
+      rh.textContent='解码器不可用'; rh.style.color='var(--warn)';
+      $('reconNote').innerHTML='重构面板需要第七阶段的 <b>decoder_clean.pt</b>：'+esc(c.decoder_error||'权重缺失')+'。先跑第七阶段训练重构器，再重启服务即可启用。';
+      $('reconBar').innerHTML='<div class="empty" style="width:100%">暂无重构数据</div>';
+    }
     $('fstd').value = c.feature_std;
     const src=$('fstdSrc');
     src.textContent = c.feature_std_source==='calibration' ? '来自拟合集' : '未拟合 · 默认值';
@@ -750,7 +850,20 @@ function render(d){
   $('mapNoisy').src = d.feature_maps.noisy;
   const label = (S.cfg.noise_types.find(n=>n.value===d.noise)||{}).label || d.noise;
   $('mapNoisyCap').textContent = d.noise==='clean' ? 'layer2 (未加噪)' : label+' · σ='+d.sigma.toFixed(4);
-  $('timeHint').textContent = '推理 '+d.elapsed_ms.toFixed(1)+' ms · '+d.device;
+  $('timeHint').textContent = '推理 '+d.elapsed_ms.toFixed(1)+' ms'+
+    (d.decode_ms ? ' · 重构 '+d.decode_ms.toFixed(1)+' ms' : '')+' · '+d.device;
+  const rec=d.reconstruction;
+  if(rec){
+    $('recTarget').src=rec.target; $('recClean').src=rec.clean; $('recNoisy').src=rec.noisy;
+    $('recCleanCap').textContent='SSIM '+rec.ssim_clean.toFixed(4)+' · '+rec.psnr_clean_db.toFixed(2)+' dB';
+    $('recNoisyCap').textContent='SSIM '+rec.ssim_noisy.toFixed(4)+' · '+rec.psnr_noisy_db.toFixed(2)+' dB';
+    const ds=rec.ssim_noisy-rec.ssim_clean, dp=rec.psnr_noisy_db-rec.psnr_clean_db;
+    $('reconBar').innerHTML=
+      '<div class="vc"><div class="k">Clean 重构 SSIM</div><div class="v">'+rec.ssim_clean.toFixed(4)+'</div></div>'+
+      '<div class="vc"><div class="k">加噪重构 SSIM</div><div class="v">'+rec.ssim_noisy.toFixed(4)+'</div></div>'+
+      '<div class="vc"><div class="k">ΔSSIM（加噪 − 干净）</div><div class="v '+(ds<-0.005?'good':ds<0?'warn':'')+'">'+(ds>=0?'+':'')+ds.toFixed(4)+'</div></div>'+
+      '<div class="vc"><div class="k">ΔPSNR</div><div class="v">'+(dp>=0?'+':'')+dp.toFixed(2)+' dB</div></div>';
+  }
   const changed=d.top1_changed, delta=d.top1_score_delta, rel=d.rel_feature_delta;
   $('verdict').innerHTML =
     '<div class="vc"><div class="k">Top-1 是否改变</div><div class="v '+(changed?'bad':'good')+'">'+(changed?'已改变':'保持不变')+'</div></div>'+
