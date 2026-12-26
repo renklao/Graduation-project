@@ -80,7 +80,15 @@ python -u calibrate_feature_std.py
 python -u evaluate_imagenet.py --calibration data/imagenet/tiny-imagenet-200/train --evaluation data/imagenet/tiny-imagenet-200/val --calibration-limit 1000 --evaluation-limit 1000 --batch-size 4 --workers 0 --alphas 0.05 0.2 --seeds 11 --out artifacts/imagenet/pilot_classification.csv
 ```
 
-Tiny train用于估计特征尺度，Tiny val用于评价；各自按固定随机种子在200类内均衡抽样。该设置会产生1个干净基线和18个加噪条件（3噪声×2强度×1种子）。JSON记录映射、切分检查、标准差和抽样规模。先检查映射构造成功、CSV准确率合理，再扩大到更多样本、强度档位和至少3个噪声种子。
+Tiny train用于估计特征尺度，Tiny val用于评价；各自按固定随机种子在200类内均衡抽样。该设置会产生1个干净基线和6个加噪条件（3噪声×2强度×1种子）。JSON记录映射、切分检查、标准差和抽样规模。先检查映射构造成功、CSV准确率合理，再扩大到更多样本、强度档位和至少3个噪声种子。
+
+正式实验扩大到 α 五档与 3 个种子，评价集用全量 Tiny val：
+
+```powershell
+python -u evaluate_imagenet.py --calibration data/imagenet/tiny-imagenet-200/train --evaluation data/imagenet/tiny-imagenet-200/val --calibration-limit 5000 --evaluation-limit 10000 --batch-size 32 --workers 0 --alphas 0.05 0.1 0.2 0.4 0.8 --seeds 11 22 33 --out artifacts/imagenet/classification.csv
+```
+
+共 46 个条件（1 个 clean 基线 + 3 噪声×5 强度×3 种子），准确率变化以 clean 行为基准计算。
 
 ## 重构隐私预实验
 
