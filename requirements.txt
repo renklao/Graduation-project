@@ -4,3 +4,4 @@ torch==2.14.1+cu126
 torchvision==0.29.1+cu126
 numpy==2.4.6
 pillow==13.0.0
+matplotlib>=3.7

@@ -126,6 +126,19 @@ python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-20
 
 checkpoint 的 `noise`/`alpha` 与评价侧 `evaluation_noise`/`evaluation_alpha` 一致即为匹配条件，据此与非匹配产物区分。产物命名 `decoder_match_{noise}_a{alpha}_eval_{noise}_a{alpha}_s11.json`；`.pt` 被 `.gitignore` 的 `artifacts/**/*.pt` 忽略，换机器需重训。`--seed` 固定 11 的理由同第九阶段，重构侧未做多种子，跨种子波动见第八阶段分类侧的 3 个种子。
 
+## 第十一阶段：隐私、效用与额外开销
+
+查看 [实验报告与三张图](artifacts/imagenet/tradeoff/report.md)、[全量对照表](artifacts/imagenet/tradeoff/summary.csv) 和 [通过筛选的对照表](artifacts/imagenet/tradeoff/eligible.csv)。第八阶段的 10000 张全量分类结果保留作独立参考。第十一阶段固定沿用第九、十阶段的 val 1000 张图，重新联合测量 Top-1 和重构指标。无噪 Top-1 为 24.70%，以跨噪声种子的平均 Top-1 至少 22.70% 为筛选条件。
+
+在项目根目录运行。第一条需要 Tiny 验证集、第五阶段的 `feature_std.json`、官方分类权重，以及第七、十阶段的 10 个本地解码器 `.pt`。第二条可直接用仓库中的记录独立重绘，需 Matplotlib 和中文字体（如微软雅黑或 Noto Sans CJK SC）。
+
+```powershell
+python -u evaluate_tradeoff.py
+python analyze_tradeoff.py
+```
+
+只重算 CSV 可用 `python analyze_tradeoff.py --no-plots`，仅依赖 Python 标准库。复跑会更新 `artifacts/imagenet/tradeoff/` 中的相应数据和图，书面报告记录本次实测，换设备或权重后需与新结果区分。模型权重未纳入 Git，缺失时按前述训练预算重建。
+
 ## 文件
 
 - `prepare_tiny_imagenet.py`：压缩包校验与解压。
@@ -136,3 +149,5 @@ checkpoint 的 `noise`/`alpha` 与评价侧 `evaluation_noise`/`evaluation_alpha
 - `calibrate_feature_std.py`：第五阶段训练子集特征尺度校准，固定噪声尺度与配置。
 - `evaluate_imagenet.py`：分类基线与加噪效用实验。
 - `imagenet_reconstruction.py`：重构器训练与SSIM/PSNR评价。
+- `evaluate_tradeoff.py`：固定样本、计时、联合评价和逐种子记录。
+- `analyze_tradeoff.py`：核验记录、计算变化与跨种子波动、筛选配置及绘图。

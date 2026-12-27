@@ -1,0 +1,47 @@
+{
+  "architecture": "torchvision-resnet18-imagenet1k-v1",
+  "torch": "2.14.1+cu126",
+  "torchvision": "0.29.1+cu126",
+  "device": "NVIDIA GeForce RTX 4060 Laptop GPU",
+  "split_check": {
+    "feature_shape": [
+      2,
+      128,
+      28,
+      28
+    ],
+    "max_abs_logit_error": 0.0,
+    "classes": 1000
+  },
+  "sample_seed": 11,
+  "seeds": [
+    11,
+    22,
+    33
+  ],
+  "noise_offset": 100000,
+  "samples": 1000,
+  "batch_size": 2,
+  "dtype": "torch.float32",
+  "payload_bytes": 401408,
+  "calibration": "../feature_std.json",
+  "scale": 0.26865,
+  "split": "val",
+  "decoder_sha256": {
+    "decoder_clean.pt": "29864ac55cc23e61dda473a58b5afbb3024e235350297516b961a1b2dbbf50d6",
+    "decoder_match_gaussian_a0.200.pt": "e9e33938a7ea84d2b9247698faf80e24542c7f28ac983149f4b6fd831a721f00",
+    "decoder_match_gaussian_a0.400.pt": "8c5f7070ba5854d26bfc41dd9d25c55be8f82678f3c718986c29b863473f9aa4",
+    "decoder_match_gaussian_a0.800.pt": "a4d2f45d4668275036334a2d6b4bbe465767d86eec5ff1ae5f9aa6e233861015",
+    "decoder_match_laplace_a0.200.pt": "fd44293191ca241e38bc65e1ea14c8953c450ddad9a607140aede1532d5f383c",
+    "decoder_match_laplace_a0.400.pt": "b3164815173cf368f29df6e3d47bcd4e4fcf048d23fc9750d202f9e0b13615c3",
+    "decoder_match_laplace_a0.800.pt": "fefbe4d0d981a9b6233cda508dad78585c98beacf63bf861ce132346c568315d",
+    "decoder_match_channel_gaussian_a0.200.pt": "336081e805cf8829e15fe2cf07217b47159439b83eed94c5cb6ac0e17576b095",
+    "decoder_match_channel_gaussian_a0.400.pt": "9181264bf99f978956297b83dabc1cc489c21d90146df61394d24527cc65d0ec",
+    "decoder_match_channel_gaussian_a0.800.pt": "80a6d9fa78fb3fee56d6751064c29b37fd9f881eb8910d424e3af15de6ddd445"
+  },
+  "warmup_batches_per_run": 1,
+  "timed_batches": 80,
+  "timing": "CUDA Events",
+  "timing_scope": "预处理张量已在设备上，edge 开始至扰动结束，每批毫秒，取中位数",
+  "samples_sha256": "10a752c55adc2113eb150aadd28a9345e2b0880df1a23af5168352612c5b7e0b"
+}
