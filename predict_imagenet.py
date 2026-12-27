@@ -10,14 +10,17 @@
 
 页面围绕课题「边云协同 + 中间特征加噪」设计：可上传图片、调节噪声类型/强度、
 对比 clean 与加噪后的 Top-k 结果，可视化 layer2 中间特征在加噪前后的变化，
-并用第七阶段的重构器把 clean / 加噪特征复原成图像，直观看到隐私侧的变化。
+并用第七/十阶段的重构器（非匹配 decoder_clean 或匹配 decoder_match_*）把
+clean / 加噪特征复原成图像，直观看到隐私侧的变化；页面 07 卡片展示第十阶段匹配对照表。
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import io
 import json
+import re
 import threading
 import time
 import webbrowser
@@ -35,13 +38,67 @@ from imagenet_reconstruction import FeatureDecoder, batch_ssim, to_rgb
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 DEFAULT_FEATURE_STD = 1.0
-DECODER_PATH = Path("artifacts") / "imagenet" / "reconstruction" / "decoder_clean.pt"
+RECON_DIR = Path("artifacts") / "imagenet" / "reconstruction"
+DECODER_PATH = RECON_DIR / "decoder_clean.pt"
+COMPARISON_CSV = Path("artifacts") / "imagenet" / "reconstruction_comparison.csv"
+COMPARISON_JSON = Path("artifacts") / "imagenet" / "reconstruction_comparison.json"
+MATCHED_DECODER_RE = re.compile(
+    r"^decoder_match_(clean|gaussian|laplace|channel_gaussian)_a(\d+\.\d+)\.pt$")
 NOISE_LABELS = {
     "clean": "无噪声 (clean 基线)",
     "gaussian": "逐元素高斯",
     "laplace": "逐元素拉普拉斯",
     "channel_gaussian": "通道共享高斯",
 }
+
+
+def _scan_matched_decoders() -> dict[tuple[str, float], Path]:
+    """扫描第十阶段按噪声条件拟合的重构器，按 (噪声类型, α) 索引。"""
+    found: dict[tuple[str, float], Path] = {}
+    if not RECON_DIR.is_dir():
+        return found
+    for path in sorted(RECON_DIR.glob("decoder_match_*.pt")):
+        matched = MATCHED_DECODER_RE.match(path.name)
+        if matched:
+            found[(matched.group(1), float(matched.group(2)))] = path
+    return found
+
+
+def _load_comparison() -> dict:
+    """读取第十阶段汇总表与结论，供页面 07 卡片使用；产物缺失时给空结构。"""
+    result: dict = {"available": False, "rows": [], "clean_baseline": None,
+                    "findings": [], "privacy_claim_boundary": None}
+    if not COMPARISON_CSV.is_file():
+        return result
+    rows, baseline = [], None
+    try:
+        with COMPARISON_CSV.open(encoding="utf-8-sig", newline="") as handle:
+            for raw in csv.DictReader(handle):
+                row = {
+                    "noise": raw["noise_type"],
+                    "alpha": float(raw["alpha"]),
+                    "condition": raw["condition"],
+                    "mean_ssim": float(raw["mean_ssim"]),
+                    "mean_psnr_db": float(raw["mean_psnr_db"]),
+                    "ssim_vs_clean": float(raw["ssim_vs_clean"]),
+                    "ssim_gain_vs_nonmatched": (
+                        float(raw["ssim_gain_vs_nonmatched"])
+                        if raw.get("ssim_gain_vs_nonmatched") else None),
+                }
+                rows.append(row)
+                if row["condition"] == "clean_baseline":
+                    baseline = row
+    except (OSError, ValueError, KeyError):
+        return result
+    if COMPARISON_JSON.is_file():
+        try:
+            meta = json.loads(COMPARISON_JSON.read_text(encoding="utf-8"))
+            result["findings"] = meta.get("findings", [])
+            result["privacy_claim_boundary"] = meta.get("privacy_claim_boundary")
+        except (OSError, ValueError):
+            pass
+    result.update({"available": True, "rows": rows, "clean_baseline": baseline})
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -55,27 +112,74 @@ class InferenceEngine:
         self.split = load_split_classifier(device)
         self.categories = self.split.categories
         self.lock = threading.Lock()
-        self.decoder = None
+        self.decoder = None           # 兼容字段：第七阶段 clean 解码器（非匹配条件）
         self.decoder_path = None
         self.decoder_error = None
-        self._load_decoder()
+        self.matched_paths = _scan_matched_decoders()
+        self.comparison = _load_comparison()
+        self._decoder_cache: dict[str, FeatureDecoder] = {}
+        self.decoder, clean_meta = self._get_decoder("clean")
+        self.decoder_path = clean_meta.get("checkpoint")
+        self.decoder_error = clean_meta.get("error")
 
-    def _load_decoder(self) -> None:
-        """加载第七阶段的 clean 特征重构器；权重缺失时降级为不提供重构面板。"""
-        if not DECODER_PATH.is_file():
-            self.decoder_error = f"未找到解码器权重 {DECODER_PATH}"
-            return
-        try:
-            checkpoint = torch.load(DECODER_PATH, map_location="cpu", weights_only=True)
-            if checkpoint.get("config", {}).get("decoder") != "FeatureDecoder-v1":
-                raise ValueError("解码器权重版本不匹配")
-            decoder = FeatureDecoder().to(self.device)
-            decoder.load_state_dict(checkpoint["model"])
-            decoder.eval()
-            self.decoder = decoder
-            self.decoder_path = str(DECODER_PATH)
-        except Exception as exc:  # noqa: BLE001
-            self.decoder_error = f"解码器加载失败: {exc}"
+    @staticmethod
+    def _decoder_id(noise: str, alpha: float) -> str:
+        return f"match:{noise}:{alpha:.3f}"
+
+    def _get_decoder(self, key: str) -> tuple[FeatureDecoder | None, dict]:
+        """按 key 懒加载并缓存解码器，返回 (模型, 元信息)；失败不抛异常。"""
+        if key == "clean":
+            path = DECODER_PATH
+            meta = {"id": "clean", "label": "decoder_clean.pt（非匹配）",
+                    "condition": "non_matched", "noise": "clean", "alpha": 0.0}
+        else:
+            _, noise, alpha_str = key.split(":")
+            alpha = float(alpha_str)
+            path = self.matched_paths.get((noise, alpha))
+            meta = {"id": key,
+                    "label": f"decoder_match_{noise}_a{alpha:.3f}.pt（匹配）",
+                    "condition": "matched", "noise": noise, "alpha": alpha}
+        if path is None or not path.is_file():
+            return None, {**meta, "error": f"未找到解码器权重 {path or key}"}
+        if key not in self._decoder_cache:
+            try:
+                checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+                if checkpoint.get("config", {}).get("decoder") != "FeatureDecoder-v1":
+                    raise ValueError("解码器权重版本不匹配")
+                decoder = FeatureDecoder().to(self.device)
+                decoder.load_state_dict(checkpoint["model"])
+                decoder.eval()
+                self._decoder_cache[key] = decoder
+            except Exception as exc:  # noqa: BLE001
+                return None, {**meta, "error": f"解码器加载失败: {exc}"}
+        return self._decoder_cache[key], {**meta, "checkpoint": str(path)}
+
+    def _resolve_decoder(self, mode: str, noise: str,
+                         alpha: float) -> tuple[FeatureDecoder | None, dict]:
+        """auto 跟随当前噪声条件；match 强制匹配；clean 强制非匹配。
+
+        匹配权重只在第十阶段核心档位存在，缺失时回落到 clean 并标注，不静默改结论。
+        """
+        if noise == "clean" or alpha == 0:
+            return self._get_decoder("clean")
+        key = self._decoder_id(noise, alpha)
+        want_match = mode == "match" or (mode == "auto" and (noise, alpha) in self.matched_paths)
+        if want_match:
+            decoder, meta = self._get_decoder(key)
+            if decoder is not None:
+                return decoder, meta
+            decoder, meta = self._get_decoder("clean")
+            return decoder, {**meta, "fallback_from": key,
+                            "error": "当前条件没有匹配重构器，已回落到非匹配解码器"}
+        return self._get_decoder("clean")
+
+    def _benchmark(self, noise: str, alpha: float, condition: str) -> dict | None:
+        """取第十阶段 1000 样本统计，用于和页面单张演示的 SSIM 对照。"""
+        for row in self.comparison["rows"]:
+            if (row["noise"] == noise and abs(row["alpha"] - alpha) < 1e-6
+                    and row["condition"] == condition):
+                return row
+        return None
 
     @staticmethod
     def _image_data_url(image: torch.Tensor) -> str:
@@ -141,6 +245,9 @@ class InferenceEngine:
         feature_std = float(payload.get("feature_std", DEFAULT_FEATURE_STD))
         seed = int(payload.get("seed", 0))
         topk = max(1, min(int(payload.get("topk", 5)), 20))
+        decoder_mode = payload.get("decoder", "auto")
+        if decoder_mode not in ("auto", "clean", "match"):
+            raise ValueError(f"未知解码器模式 {decoder_mode!r}")
         if alpha < 0 or alpha > 5:
             raise ValueError("alpha 需在 0~5 之间")
         if feature_std <= 0:
@@ -173,18 +280,20 @@ class InferenceEngine:
                 "clean": self._feature_thumbnail(f32),
                 "noisy": self._feature_thumbnail(noisy_features.float()),
             }
+            decoder, dec_meta = self._resolve_decoder(decoder_mode, noise, alpha)
             reconstruction = None
             decode_ms = 0.0
-            if want_reconstruction and self.decoder is not None:
+            if want_reconstruction and decoder is not None:
                 decode_started = time.perf_counter()
                 target = to_rgb(tensor)
-                clean_rec = self.decoder(f32)[0]
-                noisy_rec = self.decoder(noisy_features.float())[0]
+                clean_rec = decoder(f32)[0]
+                noisy_rec = decoder(noisy_features.float())[0]
 
                 def psnr_of(rec: torch.Tensor) -> float:
                     mse = (target - rec.unsqueeze(0)).square().flatten(1).mean(1).clamp_min(1e-12)
                     return float((-10 * torch.log10(mse))[0])
 
+                condition = dec_meta["condition"]
                 reconstruction = {
                     "target": self._image_data_url(target[0]),
                     "clean": self._image_data_url(clean_rec),
@@ -194,7 +303,15 @@ class InferenceEngine:
                     "psnr_clean_db": psnr_of(clean_rec),
                     "psnr_noisy_db": psnr_of(noisy_rec),
                     "decoder": "FeatureDecoder-v1",
-                    "condition": "non_matched",
+                    "condition": condition,
+                    "decoder_id": dec_meta["id"],
+                    "decoder_label": dec_meta["label"],
+                    "decoder_checkpoint": dec_meta.get("checkpoint"),
+                    "decoder_fallback": (dec_meta.get("error")
+                                         if dec_meta.get("fallback_from") else None),
+                    "benchmark": (self._benchmark(noise, alpha, condition)
+                                  or (self.comparison["clean_baseline"]
+                                      if noise == "clean" else None)),
                 }
                 decode_ms = (time.perf_counter() - decode_started) * 1000
         elapsed = (time.perf_counter() - started) * 1000 - decode_ms
@@ -241,6 +358,15 @@ class InferenceEngine:
             "decoder_available": self.decoder is not None,
             "decoder_checkpoint": self.decoder_path,
             "decoder_error": self.decoder_error,
+            "matched_decoders": [
+                {"noise": noise, "alpha": alpha, "id": self._decoder_id(noise, alpha),
+                 "checkpoint": str(path),
+                 "mean_ssim": (self._benchmark(noise, alpha, "matched") or {}).get("mean_ssim"),
+                 "ssim_gain_vs_nonmatched": (self._benchmark(noise, alpha, "matched") or {}).get(
+                     "ssim_gain_vs_nonmatched")}
+                for (noise, alpha), path in sorted(self.matched_paths.items())
+            ],
+            "comparison": self.comparison,
             "noise_types": [{"value": k, "label": v} for k, v in NOISE_LABELS.items()],
         }
 
@@ -322,6 +448,9 @@ def serve(port: int, host: str, open_browser: bool) -> None:
     url = f"http://{host}:{port}/"
     print(f"模型就绪 | {cfg['classes']} 类 | 切分 {cfg['split_layer']} | "
           f"特征 {cfg['feature_shape']} ({cfg['feature_kib']:.0f} KiB)")
+    print(f"重构器 | 非匹配 {'可用' if cfg['decoder_available'] else '缺失'} | "
+          f"匹配 {len(cfg['matched_decoders'])} 组 | "
+          f"第十阶段对照表 {'可用' if cfg['comparison']['available'] else '缺失'}")
     print(f"页面地址: {url}   (Ctrl+C 退出)")
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
@@ -572,6 +701,34 @@ select.inp{cursor:pointer;font-family:var(--sans)}
   font-size:10.5px;color:var(--dim);line-height:1.8}
 .rnote b{color:var(--warn);font-weight:600}
 .rnote .ok{color:var(--ok)}
+/* ---------- decoder switch ---------- */
+.decbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}
+.seg2{display:flex;gap:6px;background:rgba(9,16,30,.6);border:1px solid var(--border);
+  border-radius:11px;padding:4px;flex:1;min-width:270px}
+.seg2 button{flex:1;font:500 11.5px var(--sans);color:var(--muted);background:transparent;
+  border:1px solid transparent;border-radius:8px;padding:9px 8px;cursor:pointer;transition:.18s;white-space:nowrap}
+.seg2 button:hover:not(:disabled){color:var(--text)}
+.seg2 button.on{color:#06121c;font-weight:700;background:linear-gradient(120deg,var(--a1),var(--a3))}
+.seg2 button:disabled{opacity:.35;cursor:not-allowed}
+.decstat{font:10px var(--mono);color:var(--dim);line-height:1.7}
+.decstat b{color:var(--warn);font-weight:600}
+.decstat .ok{color:var(--ok)}
+/* ---------- stage10 comparison ---------- */
+.csum{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:15px}
+.ctabwrap{overflow-x:auto}
+.ctab{width:100%;border-collapse:collapse;font:10.5px var(--mono)}
+.ctab th{text-align:left;color:var(--dim);font-weight:500;padding:8px 9px;
+  border-bottom:1px solid var(--border);white-space:nowrap}
+.ctab td{padding:8px 9px;border-bottom:1px solid rgba(125,155,220,.08);
+  white-space:nowrap;color:var(--muted)}
+.ctab td.nm{color:var(--text)}
+.ctab tr:hover td{background:rgba(66,211,229,.04)}
+.dcell{display:flex;align-items:center;gap:8px;min-width:170px}
+.dtrack{position:relative;flex:1;height:6px;border-radius:4px;background:rgba(120,150,210,.1)}
+.dzero{position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:rgba(255,255,255,.28)}
+.dfill{position:absolute;top:0;height:100%;border-radius:4px}
+.dval{font:600 10.5px var(--mono);width:66px;text-align:right;flex:none}
+.dval.neg{color:var(--ok)} .dval.pos{color:var(--warn)}
 /* ---------- misc ---------- */
 .toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);opacity:0;pointer-events:none;
   background:rgba(20,28,46,.96);border:1px solid rgba(255,111,133,.45);color:#ffd9e0;
@@ -699,6 +856,13 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
 
       <section class="card">
         <div class="card-h"><h2><span class="idx">06</span> 中间特征重构 · 隐私侧</h2><span class="hint" id="reconHint">检查解码器…</span></div>
+        <div class="decbar">
+          <div class="seg2" id="decSeg">
+            <button data-v="clean" class="on">非匹配 · decoder_clean</button>
+            <button data-v="match">匹配 · decoder_match</button>
+          </div>
+          <span class="decstat" id="decStat">—</span>
+        </div>
         <div class="trip">
           <div class="rec"><img id="recTarget" alt="模型输入视图"><div class="cap">模型输入视图</div><div class="cap2">224×224 中心裁剪 · 反归一化</div></div>
           <div class="rec"><img id="recClean" alt="clean 重构"><div class="cap">Clean 特征重构</div><div class="cap2" id="recCleanCap">SSIM —</div></div>
@@ -708,6 +872,12 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
         <div class="rnote" id="reconNote">
           重构器 FeatureDecoder-v1 在 clean layer2 特征上训练（第七阶段 decoder_clean.pt），本页面为 <b>非匹配条件</b>：评价侧加噪，解码器未见过噪声。目标图是权重预处理后的 <b>224×224 中心裁剪视图</b>，不是 64×64 源文件；特征由本地 split.edge 重算，用于模拟拿到中间特征的攻击者。单张图 SSIM 仅供交互演示，正式结论见第九阶段 1000 样本统计。
         </div>
+      </section>
+
+      <section class="card">
+        <div class="card-h"><h2><span class="idx">07</span> 第十阶段 · 匹配 vs 非匹配</h2><span class="hint" id="cmpHint">—</span></div>
+        <div id="cmpBody"><div class="empty" style="width:100%">正在载入实验汇总…</div></div>
+        <div class="rnote" id="cmpNote">—</div>
       </section>
     </div>
   </div>
@@ -721,7 +891,7 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
 
 <script>
 const $ = id => document.getElementById(id);
-const S = { image:null, busy:false, noise:'clean', cfg:null };
+const S = { image:null, busy:false, noise:'clean', decoder:'clean', cfg:null };
 const fmtPct = v => (v*100).toFixed(1) + '%';
 const esc = s => String(s).replace(/[&<>"']/g, m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const PH_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="224" height="224">'+
@@ -759,7 +929,7 @@ async function api(url, opt){
     ['recTarget','recClean','recNoisy'].forEach(id=>$(id).src=PH);
     const rh=$('reconHint');
     if(c.decoder_available){
-      rh.textContent='解码器已加载 · 非匹配条件'; rh.style.color='var(--ok)';
+      rh.textContent='解码器就绪 · '+c.matched_decoders.length+' 组匹配权重'; rh.style.color='var(--ok)';
       $('reconBar').innerHTML='<div class="empty" style="width:100%">上传图片并推理<br>查看特征复原效果</div>';
     }else{
       rh.textContent='解码器不可用'; rh.style.color='var(--warn)';
@@ -773,7 +943,14 @@ async function api(url, opt){
     $('seg').innerHTML = c.noise_types.map(n =>
       '<button data-v="'+n.value+'" class="'+(n.value==='clean'?'on':'')+'">'+esc(n.label)+'</button>').join('');
     $('seg').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>selectNoise(b.dataset.v)));
+    $('decSeg').querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{
+      if(b.disabled) return; S.decoder=b.dataset.v;
+      $('decSeg').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===S.decoder));
+      refreshDecoderUI();
+    }));
     selectNoise('clean');
+    refreshDecoderUI();
+    renderComparison(c);
   }catch(e){ toast('配置加载失败: '+e.message); }
 })();
 
@@ -782,7 +959,7 @@ function selectNoise(v){
   $('seg').querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
   const dis = v==='clean';
   $('alpha').disabled=dis; $('seed').disabled=dis; $('fstd').disabled=dis;
-  refreshPipe();
+  refreshPipe(); refreshDecoderUI();
 }
 
 function refreshPipe(){
@@ -794,6 +971,94 @@ function refreshPipe(){
     '<span class="chip">单样本传输量 <b>'+c.feature_kib.toFixed(0)+' KiB</b> (FP32)</span>'+
     '<span class="chip">σ = α·s <b>'+sigma.toFixed(4)+'</b></span>'+
     '<span class="chip">噪声 <b>'+esc((c.noise_types.find(n=>n.value===S.noise)||{}).label||S.noise)+'</b></span>';
+}
+
+const signed = (v,n) => (v>=0?'+':'')+Number(v).toFixed(n);
+function noiseLabel(v){
+  const c=S.cfg; return c ? ((c.noise_types.find(n=>n.value===v)||{}).label||v) : v;
+}
+function currentMatch(){
+  const c=S.cfg; if(!c) return null;
+  const a=parseFloat($('alpha').value);
+  return (c.matched_decoders||[]).find(m=>m.noise===S.noise && Math.abs(m.alpha-a)<1e-6)||null;
+}
+function refreshDecoderUI(){
+  const c=S.cfg; if(!c) return;
+  const m=currentMatch();
+  const btn=$('decSeg').querySelector('button[data-v="match"]');
+  if(!m && S.decoder==='match'){
+    S.decoder='clean';
+    $('decSeg').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.v===S.decoder));
+  }
+  btn.disabled=!m;
+  const st=$('decStat');
+  if(m){
+    st.innerHTML='当前条件有匹配权重 · 1000 样本 SSIM <span class="ok">'+m.mean_ssim.toFixed(4)+
+      '</span> · ΔSSIM '+signed(m.ssim_gain_vs_nonmatched,4);
+  }else if(S.noise==='clean'){
+    st.textContent='无噪声条件只有 clean 基线，匹配/非匹配等价。';
+  }else{
+    st.innerHTML='<b>当前 α 无匹配权重</b> · 第十阶段只在 α=0.20 / 0.40 / 0.80 训练匹配解码器。';
+  }
+  if(c.decoder_available){
+    const rh=$('reconHint');
+    rh.textContent=(m&&S.decoder==='match'?'匹配条件 · ':'非匹配条件 · ')+
+      (m&&S.decoder==='match'?m.checkpoint.split(/[\\/]/).pop():'decoder_clean');
+    rh.style.color='var(--ok)';
+  }
+}
+
+/* ---- 第十阶段对照表 ---- */
+function renderComparison(c){
+  const cmp=c.comparison||{}, body=$('cmpBody'), note=$('cmpNote');
+  if(!cmp.available){
+    $('cmpHint').textContent='汇总表缺失';
+    body.innerHTML='<div class="empty" style="width:100%">未找到 <b>artifacts/imagenet/reconstruction_comparison.csv</b><br>先完成第十阶段并生成汇总表</div>';
+    note.textContent='页面交互不依赖该表；它只用于展示正式实验结论。';
+    return;
+  }
+  const rows=cmp.rows.filter(r=>r.condition==='matched');
+  const non=cmp.rows.filter(r=>r.condition==='non_matched');
+  const base=cmp.clean_baseline;
+  const gains=rows.map(r=>r.ssim_gain_vs_nonmatched);
+  $('cmpHint').textContent='val 1000 样本 · seed 11 · '+rows.length+' 组匹配条件';
+  let html='<div class="csum">'+
+    '<div class="vc"><div class="k">Clean 基线 SSIM (1000 样本)</div><div class="v">'+(base?base.mean_ssim.toFixed(4):'—')+'</div></div>'+
+    '<div class="vc"><div class="k">ΔSSIM 范围（匹配 − 非匹配）</div><div class="v '+((Math.max(...gains)<0)?'good':'warn')+'">'+signed(Math.min(...gains),4)+' ~ '+signed(Math.max(...gains),4)+'</div></div>'+
+    '<div class="vc"><div class="k">匹配重构器组数</div><div class="v">'+(c.matched_decoders||[]).length+' / 9</div></div>'+
+    '</div>';
+  html+='<div class="ctabwrap"><table class="ctab"><thead><tr>'+
+    '<th>噪声类型</th><th>α</th><th>非匹配 SSIM</th><th>匹配 SSIM</th>'+
+    '<th>ΔSSIM（匹配 − 非匹配）</th></tr></thead><tbody>';
+  rows.forEach(r=>{
+    const nm=non.find(x=>x.noise===r.noise && Math.abs(x.alpha-r.alpha)<1e-6);
+    const g=r.ssim_gain_vs_nonmatched, w=Math.min(Math.abs(g)/0.08*50,50), left=g<0?50-w:50;
+    const color=g<0?'var(--ok)':'var(--warn)';
+    html+='<tr><td class="nm">'+esc(noiseLabel(r.noise))+'</td><td>'+r.alpha.toFixed(2)+'</td>'+
+      '<td>'+(nm?nm.mean_ssim.toFixed(4):'—')+'</td><td>'+r.mean_ssim.toFixed(4)+'</td>'+
+      '<td><div class="dcell"><div class="dtrack"><div class="dzero"></div>'+
+      '<div class="dfill" style="left:'+left+'%;width:'+w+'%;background:'+color+'"></div></div>'+
+      '<span class="dval '+(g<0?'neg':'pos')+'">'+signed(g,4)+'</span></div></td></tr>';
+  });
+  html+='</tbody></table></div>';
+  body.innerHTML=html;
+  const fl=(cmp.findings||[]).slice(0,3).map(f=>'· '+esc(f)).join('<br>');
+  note.innerHTML='ΔSSIM 为负表示匹配重构器反而更难恢复结构。<b>SSIM 下降不等于差分隐私证明</b>。'+
+    esc(cmp.privacy_claim_boundary||'')+'<br>'+fl;
+}
+
+function reconNoteText(d, rec){
+  const matched=rec.condition==='matched', bm=rec.benchmark;
+  const head=matched
+    ? '当前为 <b>匹配条件</b>：解码器在同样的 '+esc(noiseLabel(d.noise))+' α='+d.alpha.toFixed(2)+
+      ' 噪声特征上训练（第十阶段 '+esc(rec.decoder_label)+'），模拟知道加噪配置的攻击者。'
+    : '当前为 <b>非匹配条件</b>：解码器只在 clean layer2 特征上训练（第七阶段 decoder_clean.pt），评价侧加噪，解码器未见过噪声。';
+  const stat=bm ? '第十阶段同条件 1000 样本统计：平均 SSIM <span class="ok">'+bm.mean_ssim.toFixed(4)+
+    '</span> · PSNR '+bm.mean_psnr_db.toFixed(2)+' dB。' : '';
+  return head+' 目标图是权重预处理后的 <b>224×224 中心裁剪视图</b>，不是 64×64 源文件；'+
+    '特征由本地 split.edge 重算，用于模拟拿到中间特征的攻击者。单张图 SSIM 仅供交互演示，'+
+    stat+'正式结论见第九、十阶段统计与 07 卡片。'+
+    (rec.decoder_fallback?' <b>'+esc(rec.decoder_fallback)+'</b>':'');
 }
 
 /* ---- 上传 ---- */
@@ -814,8 +1079,8 @@ $('file').addEventListener('change',e=>loadFile(e.target.files[0]));
 $('drop').addEventListener('drop',e=>loadFile(e.dataTransfer.files[0]));
 document.addEventListener('paste',e=>{ const it=[...(e.clipboardData||{}).items||[]].find(i=>i.type.startsWith('image/')); if(it) loadFile(it.getAsFile()); });
 $('clear').addEventListener('click',()=>{ S.image=null; $('preview').style.display='none'; $('drop').style.display='flex'; $('file').value=''; });
-$('alpha').addEventListener('input',e=>{ $('alphaVal').textContent=parseFloat(e.target.value).toFixed(2); refreshPipe(); });
-$('fstd').addEventListener('input',refreshPipe);
+$('alpha').addEventListener('input',e=>{ $('alphaVal').textContent=parseFloat(e.target.value).toFixed(2); refreshPipe(); refreshDecoderUI(); });
+$('fstd').addEventListener('input',()=>{ refreshPipe(); refreshDecoderUI(); });
 $('run').addEventListener('click',run);
 
 /* ---- 推理 ---- */
@@ -827,7 +1092,8 @@ async function run(){
   try{
     const d = await api('/api/predict',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:S.image, noise:S.noise, alpha:parseFloat($('alpha').value),
-        feature_std:parseFloat($('fstd').value), seed:parseInt($('seed').value||0), topk:parseInt($('topk').value)})});
+        feature_std:parseFloat($('fstd').value), seed:parseInt($('seed').value||0),
+        topk:parseInt($('topk').value), decoder:S.decoder})});
     render(d);
   }catch(e){ toast(e.message); }
   finally{ S.busy=false; btn.disabled=false; btn.textContent='开始推理'; }
@@ -858,11 +1124,19 @@ function render(d){
     $('recCleanCap').textContent='SSIM '+rec.ssim_clean.toFixed(4)+' · '+rec.psnr_clean_db.toFixed(2)+' dB';
     $('recNoisyCap').textContent='SSIM '+rec.ssim_noisy.toFixed(4)+' · '+rec.psnr_noisy_db.toFixed(2)+' dB';
     const ds=rec.ssim_noisy-rec.ssim_clean, dp=rec.psnr_noisy_db-rec.psnr_clean_db;
+    const matched=rec.condition==='matched', bm=rec.benchmark;
+    $('reconHint').textContent=(matched?'匹配条件 · ':'非匹配条件 · ')+
+      (rec.decoder_checkpoint?rec.decoder_checkpoint.split(/[\\/]/).pop():rec.decoder_id);
+    $('reconHint').style.color='var(--ok)';
+    $('reconNote').innerHTML=reconNoteText(d,rec);
     $('reconBar').innerHTML=
       '<div class="vc"><div class="k">Clean 重构 SSIM</div><div class="v">'+rec.ssim_clean.toFixed(4)+'</div></div>'+
       '<div class="vc"><div class="k">加噪重构 SSIM</div><div class="v">'+rec.ssim_noisy.toFixed(4)+'</div></div>'+
-      '<div class="vc"><div class="k">ΔSSIM（加噪 − 干净）</div><div class="v '+(ds<-0.005?'good':ds<0?'warn':'')+'">'+(ds>=0?'+':'')+ds.toFixed(4)+'</div></div>'+
-      '<div class="vc"><div class="k">ΔPSNR</div><div class="v">'+(dp>=0?'+':'')+dp.toFixed(2)+' dB</div></div>';
+      '<div class="vc"><div class="k">ΔSSIM（加噪 − 干净）</div><div class="v '+(ds<-0.005?'good':ds<0?'warn':'')+'">'+signed(ds,4)+'</div></div>'+
+      '<div class="vc"><div class="k">ΔPSNR</div><div class="v">'+signed(dp,2)+' dB</div></div>'+
+      '<div class="vc"><div class="k">1000 样本统计 SSIM</div><div class="v">'+(bm?bm.mean_ssim.toFixed(4):'—')+'</div></div>'+
+      '<div class="vc"><div class="k">重构条件 / 解码器</div><div class="v" style="font-size:12px">'+
+        (matched?'匹配':'非匹配')+' · '+esc(rec.decoder_id)+'</div></div>';
   }
   const changed=d.top1_changed, delta=d.top1_score_delta, rel=d.rel_feature_delta;
   $('verdict').innerHTML =

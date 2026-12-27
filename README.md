@@ -1,6 +1,6 @@
 # 边云协同图像分类：Tiny ImageNet-200 预实验方案
 
-项目使用 Tiny ImageNet-200 作为较小的有标签实验集，分类模型为 torchvision 官方 `ResNet18_Weights.IMAGENET1K_V1`。分类器不重新训练，冻结在 `layer2` 切分。Tiny 的200类WNID会根据数据包里的 `words.txt` 与模型权重的1000类名称严格匹配到ImageNet-1K输出编号；若不能唯一匹配，代码会停止，避免算出错误准确率。
+项目使用 Tiny ImageNet-200 作为较小的有标签实验集，分类模型为 torchvision 官方 `ResNet18_Weights.IMAGENET1K_V1`。分类器不重新训练，冻结在 `layer2` 切分。Tiny 的200类WNID优先按官方 `imagenet_class_index.json`（ILSVRC2012 WNID→1000类索引，与权重 meta["categories"] 顺序一致）映射到ImageNet-1K输出编号；缺该索引时才回退 `words.txt` 名称精确匹配，出现同名歧义（如 `n02963159` cardigan）代码会停止，避免算出错误准确率。
 
 ## 数据包与目录
 
@@ -62,7 +62,9 @@ python predict_imagenet.py --serve --port 8000
 
 浏览器打开 `http://127.0.0.1:8000/`。支持图片拖拽/粘贴上传、切换三种噪声及 α/随机种子、对比clean与加噪后的Top-k、查看layer2中间特征伪彩热力图与传输量（FP32单样本392 KiB）。服务默认绑定 `127.0.0.1`，`--no-browser` 可禁止自动打开浏览器。
 
-页面第 06 卡片是中间特征重构的隐私侧演示：若 `artifacts/imagenet/reconstruction/decoder_clean.pt` 存在，服务会自动加载该 `FeatureDecoder-v1`，把同一批 clean 与加噪特征分别复原成图像，与模型输入视图并排显示，并给出单张图的 SSIM、PSNR 及二者相对 clean 的变化。重构器在 clean layer2 特征上训练，因此这里属于**非匹配条件**（评价侧加噪、解码器未见过噪声）；目标图是权重预处理后的 224×224 中心裁剪视图，不是 64×64 源文件。单张图指标仅供交互演示，正式结论以第九阶段的 1000 样本统计为准。权重缺失时服务照常启动，仅该卡片显示不可用提示。CLI 预测不加载解码器。
+页面第 06 卡片是中间特征重构的隐私侧演示：服务启动时扫描 `artifacts/imagenet/reconstruction/decoder_clean.pt` 与第十阶段的 `decoder_match_{noise}_a{alpha}.pt`，按请求懒加载并缓存 `FeatureDecoder-v1`，把同一批 clean 与加噪特征分别复原成图像，与模型输入视图并排显示，并给出单张图的 SSIM、PSNR 及二者相对 clean 的变化。卡片顶部可切换**非匹配条件**（`decoder_clean`，评价侧加噪、解码器未见过噪声）与**匹配条件**（按当前噪声+α 训练过，模拟知道加噪配置的攻击者）；匹配权重只在第十阶段核心档位 α=0.20/0.40/0.80 存在，其余档位该选项自动禁用并提示。切换后会标注实际生效的解码器，并列出第十阶段同条件 1000 样本统计 SSIM 供对照。目标图是权重预处理后的 224×224 中心裁剪视图，不是 64×64 源文件。单张图指标仅供交互演示，正式结论以第九、十阶段的 1000 样本统计为准。权重缺失时服务照常启动，仅该卡片显示不可用提示。CLI 预测不做重构。
+
+页面第 07 卡片直接读 `artifacts/imagenet/reconstruction_comparison.csv/.json`，列出第十阶段 9 组「匹配 − 非匹配」ΔSSIM、clean 基线与结论边界（SSIM 下降不等于差分隐私证明）。汇总表缺失时给出提示，不影响推理。接口上 `/api/config` 返回 `matched_decoders` 与 `comparison`，`/api/predict` 接受 `decoder=auto|clean|match`；`auto` 在当前条件存在匹配权重时自动使用，缺失则回落到非匹配解码器并在响应里标注，不静默改结论。
 
 噪声强度遵循 `sigma = alpha * s`。若 `artifacts/` 下已有 `feature_std.json` 或 `pilot_classification.json`，页面自动读取 `feature_std_from_calibration` 作为 `s` 默认值并标注「来自拟合集」；否则使用默认值1.0并标注「未拟合 · 默认值」。**该默认值仅供交互演示，不能作为正式实验的噪声强度依据。**
 
@@ -112,6 +114,17 @@ python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-20
 ```
 
 遍历 `--noise` 三种与 `--alpha` 五档共 15 个条件。`--seed` 固定为 11：它同时决定评价集抽样与噪声随机种子，改动会换掉评价图像、破坏条件间可比性。每个条件输出 `{stem}_eval_{noise}_a{alpha}_s{seed}.json`（含 `mean_ssim`、`mean_psnr_db` 与 `evaluation_noise/alpha`）和 4 张目标图｜重构图拼接 PNG；JSON 里的 `noise`/`alpha` 来自 checkpoint 的 clean 配置，据此区分匹配与非匹配条件。
+
+## 匹配噪声重构评价（第十阶段）
+
+训练预算与第七、九阶段保持一致：train 1000 样本、batch 2、epochs 2、默认 seed 11、lr 1e-4，只改变训练侧噪声条件；评价侧为 val 1000 样本、`--seed 11`、`--feature-std 0.268650`，与第九阶段完全相同，两组结果可直接比较。仅在核心档位 α=0.20、0.40、0.80 上训练按当前噪声条件拟合的解码器，3 噪声 × 3 档共 9 组；α=0.05、0.10 沿用第九阶段非匹配条件结果，并在汇总表里标注。
+
+```powershell
+python imagenet_reconstruction.py train --data data/imagenet/tiny-imagenet-200/train --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --epochs 2 --checkpoint artifacts/imagenet/reconstruction/decoder_match_gaussian_a0.200.pt
+python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --seed 11 --checkpoint artifacts/imagenet/reconstruction/decoder_match_gaussian_a0.200.pt
+```
+
+checkpoint 的 `noise`/`alpha` 与评价侧 `evaluation_noise`/`evaluation_alpha` 一致即为匹配条件，据此与非匹配产物区分。产物命名 `decoder_match_{noise}_a{alpha}_eval_{noise}_a{alpha}_s11.json`；`.pt` 被 `.gitignore` 的 `artifacts/**/*.pt` 忽略，换机器需重训。`--seed` 固定 11 的理由同第九阶段，重构侧未做多种子，跨种子波动见第八阶段分类侧的 3 个种子。
 
 ## 文件
 

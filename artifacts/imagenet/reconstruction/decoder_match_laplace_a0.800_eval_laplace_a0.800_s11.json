@@ -1,0 +1,16 @@
+{
+  "noise": "laplace",
+  "alpha": 0.8,
+  "feature_std": 0.26865,
+  "seed": 11,
+  "decoder": "FeatureDecoder-v1",
+  "split": "layer2",
+  "weights": "IMAGENET1K_V1",
+  "preprocess": "official weights.transforms()",
+  "evaluation_noise": "laplace",
+  "evaluation_alpha": 0.8,
+  "evaluation_seed": 100011,
+  "samples": 1000,
+  "mean_ssim": 0.586200848698616,
+  "mean_psnr_db": 19.203646537780763
+}

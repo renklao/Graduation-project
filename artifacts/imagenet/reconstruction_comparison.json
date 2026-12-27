@@ -1,0 +1,74 @@
+{
+  "stage": 10,
+  "purpose": "匹配噪声重构器训练与评价（与非匹配条件对照）",
+  "clean_baseline": {
+    "mean_ssim": 0.6417235602140426,
+    "mean_psnr_db": 20.758392875671387,
+    "samples": 1000,
+    "checkpoint": "decoder_clean.pt"
+  },
+  "training_budget": {
+    "data": "tiny-imagenet-200/train",
+    "limit": 1000,
+    "batch_size": 2,
+    "epochs": 2,
+    "lr": 0.0001,
+    "seed": 11,
+    "decoder": "FeatureDecoder-v1",
+    "note": "与第七、九阶段一致；预算正式实验前定好，不因某组效果差追加训练"
+  },
+  "evaluation": {
+    "data": "tiny-imagenet-200/val",
+    "limit": 1000,
+    "batch_size": 2,
+    "seed": 11,
+    "feature_std": 0.26865,
+    "reference": "224x224 中心裁剪视图（官方预处理）",
+    "note": "与第九阶段完全相同，两组结果可直接比较"
+  },
+  "core_alphas": [
+    0.2,
+    0.4,
+    0.8
+  ],
+  "reused_alphas": [
+    0.05,
+    0.1
+  ],
+  "matched_checkpoints": 9,
+  "matched_eval_json": 9,
+  "matched_sample_png": 36,
+  "nonmatched_eval_json": 15,
+  "ssim_gain_range": {
+    "gaussian": [
+      -0.0016414725184440426,
+      0.0021021996736526605
+    ],
+    "laplace": [
+      0.0023901660442352535,
+      0.008770276069641092
+    ],
+    "channel_gaussian": [
+      -0.06942534762620933,
+      -0.020699067696928974
+    ]
+  },
+  "findings": [
+    "逐元素高斯/拉普拉斯：匹配与非匹配 SSIM 差异不超过 0.0088，评估者是否知道噪声条件几乎不改变结论。",
+    "通道共享高斯：匹配条件 SSIM 反而更低（-0.0207 ~ -0.0694），未回升到 clean 基线 0.6417。",
+    "边界：匹配解码器在固定预算（1000 样本 / 2 epoch）下训练，训练 L1 随 α 上升（clean 0.083 → channel_gaussian α=0.8 为 0.156），存在拟合不足；匹配条件 SSIM 更低不能直接解释为保护更强，只能说同预算下匹配重构器未把 SSIM 拉回。",
+    "诊断：将评价侧噪声实现 seed 从 100011 换成与训练相同的 11，SSIM 变化不超过 0.0011，排除随机流错配导致匹配结果偏低。",
+    "重构侧固定 seed 11（该 seed 同时决定评价集抽样与噪声随机种子），未做多种子；跨种子波动见第八阶段分类侧的 3 个种子。"
+  ],
+  "seed_diagnostic": {
+    "decoder_clean_channel_gaussian_a0.20": {
+      "seed_100011": 0.6282,
+      "seed_11": 0.6293
+    },
+    "decoder_match_channel_gaussian_a0.200": {
+      "seed_100011": 0.5763,
+      "seed_11": 0.577
+    }
+  },
+  "privacy_claim_boundary": "SSIM 下降只反映本评估条件下图像结构更难恢复，不构成差分隐私证明。"
+}
