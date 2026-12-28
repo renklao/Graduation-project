@@ -33,7 +33,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from imagenet_model import ARCH, EXPECTED_FEATURE_SHAPE, SPLIT_LAYER, load_split_classifier
+from imagenet_model import ARCH, CLOUD_MODES, EXPECTED_FEATURE_SHAPE, SPLIT_LAYER, load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
 from imagenet_reconstruction import FeatureDecoder, batch_ssim, to_rgb
 from tiny_imagenet_data import tiny_candidate_ids
@@ -134,9 +134,10 @@ def _decoder_directory(version: str) -> Path | None:
 class InferenceEngine:
     """持有切分模型，供 CLI 与 Web 服务共用；推理加锁避免并发 CUDA 冲突。"""
 
-    def __init__(self, device: torch.device, decoder_version: str = "auto"):
+    def __init__(self, device: torch.device, decoder_version: str = "auto",
+                 cloud_mode: str = "finetuned"):
         self.device = device
-        self.split = load_split_classifier(device)
+        self.split = load_split_classifier(device, cloud_mode=cloud_mode)
         self.categories = self.split.categories
         try:
             calibration = json.loads((ARTIFACTS / "feature_std.json").read_text(encoding="utf-8"))
@@ -417,6 +418,8 @@ class InferenceEngine:
             "device": str(self.device),
             "cuda_name": torch.cuda.get_device_name(0) if self.device.type == "cuda" else "CPU",
             "classes": len(self.categories),
+            "cloud_mode": self.split.cloud_mode,
+            "cloud_checkpoint": self.split.cloud_checkpoint,
             "tiny_candidates_available": self.tiny_ids is not None,
             "feature_shape": list(EXPECTED_FEATURE_SHAPE),
             "feature_kib": int(np.prod(EXPECTED_FEATURE_SHAPE)) * 4 / 1024,
@@ -510,14 +513,15 @@ def make_handler(engine: InferenceEngine):
     return Handler
 
 
-def serve(port: int, host: str, open_browser: bool, decoder_version: str = "auto") -> None:
+def serve(port: int, host: str, open_browser: bool, decoder_version: str = "auto",
+          cloud_mode: str = "finetuned") -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"加载 {ARCH} 到 {device} ...")
-    engine = InferenceEngine(device, decoder_version)
+    engine = InferenceEngine(device, decoder_version, cloud_mode)
     cfg = engine.config()
     server = ThreadingHTTPServer((host, port), make_handler(engine))
     url = f"http://{host}:{port}/"
-    print(f"模型就绪 | {cfg['classes']} 类 | 切分 {cfg['split_layer']} | "
+    print(f"模型就绪 | {cfg['classes']} 类 | 云端 {cfg['cloud_mode']} | 切分 {cfg['split_layer']} | "
           f"特征 {cfg['feature_shape']} ({cfg['feature_kib']:.0f} KiB)")
     print(f"重构器 {engine.decoder_version} | 非匹配 {'可用' if cfg['decoder_available'] else '缺失'} | "
           f"匹配 {len(cfg['matched_decoders'])} 组 | "
@@ -533,11 +537,12 @@ def serve(port: int, host: str, open_browser: bool, decoder_version: str = "auto
         server.server_close()
 
 
-def predict_cli(image_path: Path, topk: int, candidates: int = 1000) -> None:
+def predict_cli(image_path: Path, topk: int, candidates: int = 1000,
+                cloud_mode: str = "finetuned") -> None:
     if not image_path.is_file():
         raise FileNotFoundError(image_path)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    engine = InferenceEngine(device)
+    engine = InferenceEngine(device, cloud_mode=cloud_mode)
     data_url = "data:image/png;base64," + base64.b64encode(image_path.read_bytes()).decode("ascii")
     result = engine.predict({"image": data_url, "topk": topk, "noise": "clean", "candidates": candidates},
                             want_reconstruction=False)
@@ -560,12 +565,14 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true", help="启动服务时不自动打开浏览器")
     parser.add_argument("--decoder-version", choices=("auto", "v2"), default="auto",
                         help="仅使用 V2。指定 v2 时校验失败会停止启动，auto 仍可分类")
+    parser.add_argument("--cloud", choices=CLOUD_MODES, default="finetuned",
+                        help="云端模式；finetuned=方案二微调云端（默认），frozen=官方冻结云端")
     args = parser.parse_args()
 
     if args.serve:
-        serve(args.port, args.host, not args.no_browser, args.decoder_version)
+        serve(args.port, args.host, not args.no_browser, args.decoder_version, args.cloud)
     elif args.image is not None:
-        predict_cli(args.image, args.topk, args.candidates)
+        predict_cli(args.image, args.topk, args.candidates, args.cloud)
     else:
         parser.error("请提供图片路径，或使用 --serve 启动交互页面")
 
@@ -1026,6 +1033,7 @@ async function api(url, opt){
       '<span class="badge">设备 <b>'+esc(c.device)+(c.cuda_name && c.device!=='cpu' ? ' · '+esc(c.cuda_name) : '')+'</b></span>'+
       '<span class="badge">重构器 <b>'+(c.decoder_available?'V2':'不可用')+'</b></span>'+
       '<span class="badge">模型输出 <b>'+c.classes+' 类</b></span>'+
+      '<span class="badge">云端 <b>'+esc(c.cloud_mode||'frozen')+'</b></span>'+
       '<span class="badge">切分 <b>'+esc(c.split_layer)+'</b></span>';
     $('archHint').textContent = c.arch;
     $('mapClean').src = PH; $('mapNoisy').src = PH;

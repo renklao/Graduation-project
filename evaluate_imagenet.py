@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader
 
-from imagenet_model import ARCH, WEIGHTS, check_split_equivalence, load_split_classifier
+from imagenet_model import ARCH, CLOUD_MODES, WEIGHTS, check_split_equivalence, load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, estimate_feature_std, make_generator
 from tiny_imagenet_data import make_tiny_dataset
 
@@ -29,16 +29,23 @@ def main() -> None:
     parser.add_argument("--sample-seed", type=int, default=42)
     parser.add_argument("--alphas", type=float, nargs="+", default=[0.05, 0.1, 0.2, 0.4, 0.8])
     parser.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
-    parser.add_argument("--out", type=Path, default=ROOT / "artifacts" / "imagenet" / "classification.csv")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="输出 CSV；不指定时按云端模式选择默认路径")
+    parser.add_argument("--cloud", choices=CLOUD_MODES, default="finetuned",
+                        help="云端模式：finetuned=方案二微调云端，frozen=官方冻结云端（复跑主实验）")
     args = parser.parse_args()
     if args.calibration_limit <= 0 or args.evaluation_limit <= 0 or args.batch_size <= 0:
         raise ValueError("样本数和batch-size必须是正整数")
+    if args.out is None:
+        args.out = (ROOT / "artifacts" / "imagenet" /
+                    ("cloud_finetune_pilot/classification_finetuned.csv" if args.cloud == "finetuned"
+                     else "classification.csv"))
     calibration_root, evaluation_root = args.calibration.resolve(), args.evaluation.resolve()
     if calibration_root == evaluation_root or calibration_root in evaluation_root.parents or evaluation_root in calibration_root.parents:
         raise ValueError("calibration与evaluation必须使用不重叠的Tiny ImageNet train/val目录")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    split = load_split_classifier(device)
+    split = load_split_classifier(device, cloud_mode=args.cloud)
     calibration = make_tiny_dataset(args.calibration, split.preprocess, split.categories,
                                     args.calibration_limit, args.sample_seed)
     evaluation = make_tiny_dataset(args.evaluation, split.preprocess, split.categories,
@@ -77,6 +84,7 @@ def main() -> None:
         row = {
             "architecture": ARCH,
             "weights": "IMAGENET1K_V1",
+            "cloud_mode": split.cloud_mode,
             "dataset": "Tiny ImageNet-200",
             "noise_type": noise_type,
             "alpha": alpha,
@@ -102,6 +110,10 @@ def main() -> None:
         "dataset": "Tiny ImageNet-200",
         "num_dataset_classes": 200,
         "classifier_output_classes": 1000,
+        "cloud_mode": split.cloud_mode,
+        "cloud_checkpoint": split.cloud_checkpoint,
+        "cloud_output_scope": ("Tiny 200 候选列有效，其余 800 列为屏蔽值" if split.cloud_mode == "finetuned"
+                               else "官方 1000 类冻结云端"),
         "wnid_to_imagenet1k": {wnid: index for wnid, index in zip(cal_base.wnids, cal_base.class_ids)},
         "preprocessing": "torchvision ResNet18_Weights.IMAGENET1K_V1.transforms()",
         "split_layer": "layer2",

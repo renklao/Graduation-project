@@ -32,6 +32,10 @@ data/imagenet/tiny-imagenet-200/
 - 噪声：逐元素高斯、逐元素拉普拉斯、通道级高斯；边际标准差 `sigma=alpha*s`。
 - 评估准确率时，Tiny的标签先映射到对应的ImageNet-1K类别编号，不能把Tiny本地0–199编号直接与模型argmax比较。
 
+### 云端微调替换（方案二）
+
+`load_split_classifier(device, cloud_mode='frozen'|'finetuned')` 可把云端替换为 clean 微调权重（`artifacts/imagenet/cloud_finetune_pilot/cloud_pilot.pt`），边端权重与 BN 统计量完全不变。微调云端 `fc` 为 200 类，由 `FineTunedCloud` 散射回 1000 类编号空间（其余 800 列屏蔽），因此现有 1000 类标签口径与候选列筛选逻辑无需改动。`--cloud` 参数在 `predict_imagenet.py` 与 `evaluate_imagenet.py` 中默认 `finetuned`，可显式设 `frozen` 复跑主实验；微调实验默认输出到 `artifacts/imagenet/cloud_finetune_pilot/`，不覆盖 `classification.csv`。定标、重构与 V2 联合评价脚本仍走 `frozen`，避免污染已完成产物。见[验证报告](artifacts/imagenet/cloud_finetune_pilot/report.md)：口径为 200 类封闭集，不可与主实验 1000 类 23.24% 直接比较。
+
 ## 环境和数据校验
 
 在已激活的 `(bishe)` PowerShell 环境里：
@@ -153,3 +157,4 @@ python predict_imagenet.py --serve --decoder-version v2
 - `train_reconstruction_v2.py`：整套 V2 重构器训练及选模。
 - `evaluate_tradeoff.py`：固定样本、计时、联合评价和逐种子记录。
 - `analyze_tradeoff.py`：核验记录、计算变化与跨种子波动、筛选配置及绘图。
+- `pilot_finetune_cloud.py`：方案二小规模验证——冻结边端、clean 微调云端（fc→200类）并对照噪声效用曲线。

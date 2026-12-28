@@ -1,0 +1,15 @@
+﻿model,condition,noise_type,alpha,seed,feature_std,accuracy,correct,count
+frozen,clean,clean,0.0,11,0.26864983475212495,0.4735,947,2000
+frozen,gaussian_a0.40,gaussian,0.4,11,0.26864983475212495,0.4705,941,2000
+frozen,gaussian_a0.80,gaussian,0.8,11,0.26864983475212495,0.46,920,2000
+frozen,laplace_a0.40,laplace,0.4,11,0.26864983475212495,0.4705,941,2000
+frozen,laplace_a0.80,laplace,0.8,11,0.26864983475212495,0.4425,885,2000
+frozen,channel_gaussian_a0.40,channel_gaussian,0.4,11,0.26864983475212495,0.207,414,2000
+frozen,channel_gaussian_a0.80,channel_gaussian,0.8,11,0.26864983475212495,0.0225,45,2000
+finetuned,clean,clean,0.0,11,0.26864983475212495,0.5895,1179,2000
+finetuned,gaussian_a0.40,gaussian,0.4,11,0.26864983475212495,0.5765,1153,2000
+finetuned,gaussian_a0.80,gaussian,0.8,11,0.26864983475212495,0.5475,1095,2000
+finetuned,laplace_a0.40,laplace,0.4,11,0.26864983475212495,0.5815,1163,2000
+finetuned,laplace_a0.80,laplace,0.8,11,0.26864983475212495,0.541,1082,2000
+finetuned,channel_gaussian_a0.40,channel_gaussian,0.4,11,0.26864983475212495,0.2655,531,2000
+finetuned,channel_gaussian_a0.80,channel_gaussian,0.8,11,0.26864983475212495,0.041,82,2000
