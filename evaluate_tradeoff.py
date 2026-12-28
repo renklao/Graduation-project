@@ -1,6 +1,7 @@
 """第十一阶段。固定验证图像，在同一份 layer2 特征上联合评价分类与重构。"""
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
@@ -39,16 +40,22 @@ def write_csv(name, rows):
         writer.writerows(rows)
 
 
-def load_decoders(device, scale):
+def load_decoders(device, scale, version="v1"):
     decoders, files = {}, {}
+    directory = (BASE / "v2" if version == "v2" else BASE) / "reconstruction"
+    plan = {}
+    if version == "v2":
+        plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+        if hashlib.sha256((directory / "train_samples.csv").read_bytes()).hexdigest() != plan["samples_sha256"]:
+            raise ValueError("V2 训练清单与配置不一致")
     keys = [CLEAN] + [(k, a) for k in NOISE_TYPES for a in MATCHED]
     for key in keys:
         kind, alpha = key
         name = "clean" if key == CLEAN else f"match_{kind}_a{alpha:.3f}"
-        path = BASE / "reconstruction" / f"decoder_{name}.pt"
+        path = directory / f"decoder_{name}.pt"
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         config = checkpoint["config"]
-        expected = dict(noise=kind, alpha=alpha, split="layer2", weights="IMAGENET1K_V1",
+        expected = dict(plan, noise=kind, alpha=alpha, split="layer2", weights="IMAGENET1K_V1",
                         decoder="FeatureDecoder-v1", seed=11)
         if any(config[k] != v for k, v in expected.items()) or not math.isclose(
                 config["feature_std"], scale, abs_tol=5e-7):
@@ -132,7 +139,9 @@ def benchmark(edge, batches, scale):
 
 
 @torch.inference_mode()
-def main():
+def main(version="v1"):
+    global OUT
+    OUT = (BASE / "v2" if version == "v2" else BASE) / "tradeoff"
     OUT.mkdir(parents=True, exist_ok=True)
     calibration = json.loads((BASE / "feature_std.json").read_text(encoding="utf-8"))
     if (calibration["architecture"], calibration["split_layer"],
@@ -143,7 +152,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = load_split_classifier(device)
     split.full.requires_grad_(False)
-    decoders, files = load_decoders(device, scale)
+    decoders, files = load_decoders(device, scale, version)
     dataset = make_tiny_dataset(ROOT / "data/imagenet/tiny-imagenet-200/val", split.preprocess,
                                 split.categories, COUNT, SAMPLE_SEED)
     if len(dataset) != COUNT or dataset.dataset.wnid_to_imagenet1k != calibration["wnid_to_imagenet1k"]:
@@ -203,7 +212,8 @@ def main():
                 device=torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
                 split_check=check, sample_seed=SAMPLE_SEED, seeds=SEEDS, noise_offset=NOISE_OFFSET,
                 samples=COUNT, batch_size=BATCH, dtype=str(feature.dtype), payload_bytes=payload,
-                calibration="../feature_std.json", scale=scale, split="val",
+                calibration="../../feature_std.json" if version == "v2" else "../feature_std.json",
+                decoder_version=version, scale=scale, split="val",
                 decoder_sha256=dict(files.values()), warmup_batches_per_run=1,
                 timed_batches=TIMED_BATCHES, timing="CUDA Events" if device.type == "cuda" else "perf_counter",
                 timing_scope="预处理张量已在设备上，edge 开始至扰动结束，每批毫秒，取中位数",
@@ -214,4 +224,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=("v1", "v2"), default="v1")
+    main(parser.parse_args().version)

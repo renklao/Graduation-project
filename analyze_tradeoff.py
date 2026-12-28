@@ -10,7 +10,8 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median, stdev
 
-OUT = Path(__file__).resolve().parent / "artifacts/imagenet/tradeoff"
+BASE = Path(__file__).resolve().parent / "artifacts/imagenet"
+OUT = BASE / "tradeoff"
 LIMIT_PP = 2
 METHODS = {
     "gaussian": ("逐元素高斯", "#1165ad", "o"),
@@ -104,6 +105,26 @@ def summarize(runs):
     return summary
 
 
+def write_comparison(summary):
+    """供演示页面使用，各组以三个评价噪声种子的均值作比较。"""
+    ref = {(r["noise_type"], r["alpha"]): r["ssim"] for r in summary
+           if r["condition"] == "non_matched"}
+    rows = []
+    for r in summary:
+        kind, alpha = r["noise_type"], r["alpha"]
+        condition = "clean_baseline" if kind == "clean" else r["condition"]
+        gain = r["ssim"] - ref[kind, alpha] if condition == "matched" else None
+        rows.append(dict(noise_type=kind, alpha=alpha, condition=condition,
+                         mean_ssim=r["ssim"], mean_psnr_db=r["psnr_db"],
+                         ssim_vs_clean=r["delta_ssim"], ssim_gain_vs_nonmatched=gain,
+                         run_ids=r["run_ids"]))
+    with (OUT.parent / "reconstruction_comparison.csv").open(
+            "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def plot(summary, meta):
     import matplotlib
     matplotlib.use("Agg")
@@ -141,6 +162,31 @@ def plot(summary, meta):
         fig.savefig(OUT / f"{name}.png", dpi=180)
         plt.close(fig)
 
+    if meta.get("decoder_version") == "v2":
+        fig, axes = plt.subplots(1, 3, figsize=(13, 5.2), sharey=True)
+        fig.subplots_adjust(left=.075, right=.98, top=.73, bottom=.21, wspace=.13)
+        fig.text(.045, .90, "重构器训练进度", weight="bold", fontsize=18)
+        fig.text(.97, .91, "Tiny train   /   每组训练 5000 张   /   留出 400 张", ha="right", color=ink)
+        for ax, (kind, (name, _, _)) in zip(axes, METHODS.items()):
+            ax.set_title(name, loc="left", pad=10, fontsize=12, weight="bold")
+            ax.set_axisbelow(True)
+            ax.grid(color="#e2eaf2", lw=.8)
+            for alpha, color in zip((0, .2, .4, .8), (ink, "#008375", "#1165ad", "#c45516")):
+                tag = f"match_{kind}_a{alpha:.3f}" if alpha else "clean"
+                log = read_csv(f"../reconstruction/decoder_{tag}.csv")
+                epochs = [int(r["epoch"]) for r in log]
+                scores = [float(r["holdout_ssim"]) for r in log]
+                i = scores.index(max(scores))
+                ax.plot(epochs, scores, lw=1.8, color=color, ls="-" if alpha else "--",
+                        label=f"α = {alpha:.2f}" if alpha else "无噪基线")
+                ax.scatter(epochs[i], scores[i], color=color, s=27)
+            ax.set_xticks([1, 2, 4, 6, 8, 10])
+            ax.set_xlabel("训练轮次")
+        axes[0].set_ylabel("留出集平均 SSIM")
+        fig.legend(*axes[0].get_legend_handles_labels(), loc="upper left",
+                   bbox_to_anchor=(.035, .88), ncols=4, frameon=False)
+        save(fig, "training", "圆点为各组保存的最佳轮次。训练和选模只使用 Tiny train，正式验证集仅用于最后评价。")
+
     def series(kind, condition):
         return sorted((r for r in summary if r["noise_type"] == kind and r["condition"] == condition),
                       key=lambda r: r["alpha"])
@@ -158,6 +204,12 @@ def plot(summary, meta):
         ax.set_xlim(-.02, .83)
         ax.set_xlabel("噪声强度 α")
 
+    def ssim_bounds(rows):
+        low = min(r["ssim"] - (r["ssim_sd"] or 0) for r in rows)
+        high = max(r["ssim"] + (r["ssim_sd"] or 0) for r in rows)
+        pad = max(.001, (high - low) * .15)
+        return low - pad, high + pad
+
     fig, axes = panels("噪声强度与分类准确率", ("全部观测点", "比较线附近的局部放大"))
     for ax, bounds in zip(axes, [(0, 27), (21, 25.7)]):
         curve(ax, "top1_pct", "non_matched")
@@ -171,13 +223,13 @@ def plot(summary, meta):
         curve(ax, "ssim", condition)
         ax.axhline(clean["ssim"], ls=":", color=ink)
         ax.set_ylabel("平均 SSIM")
-        ax.set_ylim(.48, .652)
+        ax.set_ylim(*ssim_bounds(summary))
     save(fig, "ssim", "虚线为无噪基线。误差线表示种子间的样本标准差。α 为 0.05 和 0.10 时只有非匹配结果，右图不补点。")
 
     fig, axes = panels("准确率约束下的隐私与效用", ("非匹配 · 通过筛选的观测点", "匹配 · 通过筛选的核心档位"))
     for ax, condition in zip(axes, ["non_matched", "matched"]):
         ax.set_xlim(-.09, 2.12)
-        ax.set_ylim(.622, .644)
+        ax.set_ylim(*ssim_bounds([r for r in summary if r["eligible"]]))
         ax.set_xticks([0, .5, 1, 1.5, 2])
         ax.set_xlabel("相对无噪的 Top-1 损失（百分点）")
         ax.set_ylabel("平均 SSIM")
@@ -200,13 +252,18 @@ def plot(summary, meta):
 
 
 def main():
+    global OUT
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", choices=("v1", "v2"), default="v1")
     parser.add_argument("--no-plots", action="store_true", help="仅用标准库生成 CSV")
     args = parser.parse_args()
+    OUT = (BASE / "v2" if args.version == "v2" else BASE) / "tradeoff"
     runs = read_csv("runs.csv")
     meta = json.loads((OUT / "metadata.json").read_text(encoding="utf-8"))
     validate(runs, meta)
     summary = summarize(runs)
+    if args.version == "v2":
+        write_comparison(summary)
     for name, rows in [("summary", summary), ("eligible", [r for r in summary if r["eligible"]])]:
         with (OUT / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(summary[0]))

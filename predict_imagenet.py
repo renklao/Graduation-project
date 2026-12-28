@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import hashlib
 import io
 import json
 import re
@@ -42,8 +43,6 @@ ROOT = Path(__file__).resolve().parent
 ARTIFACTS = ROOT / "artifacts" / "imagenet"
 RECON_DIR = ARTIFACTS / "reconstruction"
 DECODER_PATH = RECON_DIR / "decoder_clean.pt"
-COMPARISON_CSV = ARTIFACTS / "reconstruction_comparison.csv"
-COMPARISON_JSON = ARTIFACTS / "reconstruction_comparison.json"
 EXAMPLE = ROOT / "data/imagenet/tiny-imagenet-200/val/images/val_25.JPEG"
 MATCHED_DECODER_RE = re.compile(
     r"^decoder_match_(clean|gaussian|laplace|channel_gaussian)_a(\d+\.\d+)\.pt$")
@@ -55,27 +54,29 @@ NOISE_LABELS = {
 }
 
 
-def _scan_matched_decoders() -> dict[tuple[str, float], Path]:
+def _scan_matched_decoders(directory: Path) -> dict[tuple[str, float], Path]:
     """扫描第十阶段按噪声条件拟合的重构器，按 (噪声类型, α) 索引。"""
     found: dict[tuple[str, float], Path] = {}
-    if not RECON_DIR.is_dir():
+    if not directory.is_dir():
         return found
-    for path in sorted(RECON_DIR.glob("decoder_match_*.pt")):
+    for path in sorted(directory.glob("decoder_match_*.pt")):
         matched = MATCHED_DECODER_RE.match(path.name)
         if matched:
             found[(matched.group(1), float(matched.group(2)))] = path
     return found
 
 
-def _load_comparison() -> dict:
+def _load_comparison(directory: Path) -> dict:
     """读取第十阶段汇总表与结论，供页面 07 卡片使用；产物缺失时给空结构。"""
     result: dict = {"available": False, "rows": [], "clean_baseline": None,
                     "findings": [], "privacy_claim_boundary": None}
-    if not COMPARISON_CSV.is_file():
+    table = directory / "reconstruction_comparison.csv"
+    details = directory / "reconstruction_comparison.json"
+    if not table.is_file():
         return result
     rows, baseline = [], None
     try:
-        with COMPARISON_CSV.open(encoding="utf-8-sig", newline="") as handle:
+        with table.open(encoding="utf-8-sig", newline="") as handle:
             for raw in csv.DictReader(handle):
                 row = {
                     "noise": raw["noise_type"],
@@ -93,9 +94,9 @@ def _load_comparison() -> dict:
                     baseline = row
     except (OSError, ValueError, KeyError):
         return result
-    if COMPARISON_JSON.is_file():
+    if details.is_file():
         try:
-            meta = json.loads(COMPARISON_JSON.read_text(encoding="utf-8"))
+            meta = json.loads(details.read_text(encoding="utf-8"))
             result["findings"] = meta.get("findings", [])
             result["privacy_claim_boundary"] = meta.get("privacy_claim_boundary")
         except (OSError, ValueError):
@@ -104,13 +105,35 @@ def _load_comparison() -> dict:
     return result
 
 
+def _decoder_directory(version: str) -> Path:
+    """只在整套 V2 权重与本轮评价一致时启用，避免混用两次实验。"""
+    if version == "v1":
+        return ARTIFACTS
+    directory = ARTIFACTS / "v2"
+    try:
+        meta = json.loads((directory / "tradeoff/metadata.json").read_text(encoding="utf-8"))
+        hashes = meta["decoder_sha256"]
+        names = {"decoder_clean.pt"} | {f"decoder_match_{k}_a{a:.3f}.pt"
+                                        for k in NOISE_TYPES for a in (.2, .4, .8)}
+        if (set(hashes) == names and meta.get("decoder_version") == "v2"
+                and (directory / "reconstruction_comparison.csv").is_file()
+                and all(hashlib.sha256((directory / "reconstruction" / name).read_bytes()).hexdigest()
+                        == hashes[name] for name in names)):
+            return directory
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    if version == "v2":
+        raise ValueError("新版重构器未完整训练、评价或权重已变化，请检查 artifacts/imagenet/v2")
+    return ARTIFACTS
+
+
 # --------------------------------------------------------------------------- #
 # 推理核心
 # --------------------------------------------------------------------------- #
 class InferenceEngine:
     """持有切分模型，供 CLI 与 Web 服务共用；推理加锁避免并发 CUDA 冲突。"""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, decoder_version: str = "auto"):
         self.device = device
         self.split = load_split_classifier(device)
         self.categories = self.split.categories
@@ -118,8 +141,11 @@ class InferenceEngine:
         self.decoder = None           # 兼容字段：第七阶段 clean 解码器（非匹配条件）
         self.decoder_path = None
         self.decoder_error = None
-        self.matched_paths = _scan_matched_decoders()
-        self.comparison = _load_comparison()
+        directory = _decoder_directory(decoder_version)
+        self.decoder_version = "v1" if directory == ARTIFACTS else "v2"
+        self.clean_path = directory / "reconstruction/decoder_clean.pt"
+        self.matched_paths = _scan_matched_decoders(self.clean_path.parent)
+        self.comparison = _load_comparison(directory)
         self._decoder_cache: dict[str, tuple[FeatureDecoder, float]] = {}
         self.decoder, clean_meta = self._get_decoder("clean")
         self.decoder_path = clean_meta.get("checkpoint")
@@ -132,7 +158,7 @@ class InferenceEngine:
     def _get_decoder(self, key: str) -> tuple[FeatureDecoder | None, dict]:
         """按 key 懒加载并缓存解码器，返回 (模型, 元信息)；失败不抛异常。"""
         if key == "clean":
-            path = DECODER_PATH
+            path = self.clean_path
             meta = {"id": "clean", "label": "decoder_clean.pt（非匹配）",
                     "condition": "non_matched", "noise": "clean", "alpha": 0.0}
         else:
@@ -150,7 +176,8 @@ class InferenceEngine:
                 config = checkpoint["config"]
                 expected = dict(decoder="FeatureDecoder-v1", split="layer2", weights="IMAGENET1K_V1",
                                 noise=meta["noise"], alpha=meta["alpha"])
-                if any(config.get(k) != v for k, v in expected.items()):
+                if (config.get("version", "v1") != self.decoder_version
+                        or any(config.get(k) != v for k, v in expected.items())):
                     raise ValueError("权重配置与解码器不符")
                 decoder = FeatureDecoder().to(self.device)
                 decoder.load_state_dict(checkpoint["model"])
@@ -377,6 +404,7 @@ class InferenceEngine:
             "feature_std": std,
             "feature_std_source": std_source,
             "example_available": EXAMPLE.is_file(),
+            "decoder_version": self.decoder_version,
             "decoder_available": self.decoder is not None,
             "decoder_checkpoint": self.decoder_path,
             "decoder_error": self.decoder_error,
@@ -463,16 +491,16 @@ def make_handler(engine: InferenceEngine):
     return Handler
 
 
-def serve(port: int, host: str, open_browser: bool) -> None:
+def serve(port: int, host: str, open_browser: bool, decoder_version: str = "auto") -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"加载 {ARCH} 到 {device} ...")
-    engine = InferenceEngine(device)
+    engine = InferenceEngine(device, decoder_version)
     cfg = engine.config()
     server = ThreadingHTTPServer((host, port), make_handler(engine))
     url = f"http://{host}:{port}/"
     print(f"模型就绪 | {cfg['classes']} 类 | 切分 {cfg['split_layer']} | "
           f"特征 {cfg['feature_shape']} ({cfg['feature_kib']:.0f} KiB)")
-    print(f"重构器 | 非匹配 {'可用' if cfg['decoder_available'] else '缺失'} | "
+    print(f"重构器 {engine.decoder_version} | 非匹配 {'可用' if cfg['decoder_available'] else '缺失'} | "
           f"匹配 {len(cfg['matched_decoders'])} 组 | "
           f"第十阶段对照表 {'可用' if cfg['comparison']['available'] else '缺失'}")
     print(f"页面地址: {url}   (Ctrl+C 退出)")
@@ -508,10 +536,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true", help="启动服务时不自动打开浏览器")
+    parser.add_argument("--decoder-version", choices=("auto", "v1", "v2"), default="auto",
+                        help="auto 优先使用完整评价后的新版重构器")
     args = parser.parse_args()
 
     if args.serve:
-        serve(args.port, args.host, not args.no_browser)
+        serve(args.port, args.host, not args.no_browser, args.decoder_version)
     elif args.image is not None:
         predict_cli(args.image, args.topk)
     else:
@@ -913,7 +943,7 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
       </section>
 
       <section class="card">
-        <div class="card-h"><h2><span class="idx">07</span> 第十阶段 · 匹配 vs 非匹配</h2><span class="hint" id="cmpHint">—</span></div>
+        <div class="card-h"><h2><span class="idx">07</span> 验证集 · 匹配与非匹配</h2><span class="hint" id="cmpHint">—</span></div>
         <div id="cmpBody"><div class="empty" style="width:100%">正在载入实验汇总…</div></div>
         <div class="rnote" id="cmpNote">—</div>
       </section>
@@ -964,6 +994,7 @@ async function api(url, opt){
     $('badges').innerHTML =
       '<span class="badge"><span class="dot"></span>模型已就绪</span>'+
       '<span class="badge">设备 <b>'+esc(c.device)+(c.cuda_name && c.device!=='cpu' ? ' · '+esc(c.cuda_name) : '')+'</b></span>'+
+      '<span class="badge">重构器 <b>'+c.decoder_version.toUpperCase()+'</b></span>'+
       '<span class="badge">类别 <b>'+c.classes+'</b></span>'+
       '<span class="badge">切分 <b>'+esc(c.split_layer)+'</b></span>';
     $('archHint').textContent = c.arch;
@@ -1062,7 +1093,8 @@ function renderComparison(c){
   const non=cmp.rows.filter(r=>r.condition==='non_matched');
   const base=cmp.clean_baseline;
   const gains=rows.map(r=>r.ssim_gain_vs_nonmatched);
-  $('cmpHint').textContent='val 1000 样本 · seed 11 · '+rows.length+' 组匹配条件';
+  $('cmpHint').textContent=c.decoder_version.toUpperCase()+' · 1000 张 · '+
+    (c.decoder_version==='v2'?'3 个噪声种子均值':'种子 11')+' · '+rows.length+' 组匹配条件';
   let html='<div class="csum">'+
     '<div class="vc"><div class="k">Clean 基线 SSIM (1000 样本)</div><div class="v">'+(base?base.mean_ssim.toFixed(4):'—')+'</div></div>'+
     '<div class="vc"><div class="k">ΔSSIM 范围（匹配 − 非匹配）</div><div class="v '+((Math.max(...gains)<0)?'good':'warn')+'">'+signed(Math.min(...gains),4)+' ~ '+signed(Math.max(...gains),4)+'</div></div>'+
@@ -1108,7 +1140,8 @@ function renderReconstruction(d){
   show('recClean',base);
   show('recNon',non,'未加噪');
   show('recMatch',match,non?'无匹配结果':'未加噪');
-  $('reconHint').textContent=non?noiseLabel(d.noise)+' · α '+d.alpha.toFixed(2)+' · 种子 '+d.seed:'无噪声 · 仅基线';
+  $('reconHint').textContent=S.cfg.decoder_version.toUpperCase()+' · '+
+    (non?noiseLabel(d.noise)+' · α '+d.alpha.toFixed(2)+' · 种子 '+d.seed:'无噪声 · 仅基线');
   function difference(title,a,b){
     return '<div class="vc"><div class="k">'+title+'</div><div class="v">'+signed(a.ssim-b.ssim,4)+
       ' <small>SSIM</small></div><small>ΔPSNR '+signed(a.psnr_db-b.psnr_db,2)+' dB</small></div>';

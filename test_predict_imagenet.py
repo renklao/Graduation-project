@@ -1,11 +1,56 @@
 """演示页联合重构回归测试。使用本地预训练权重，缺失时跳过。"""
 import base64
+import csv
+import json
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 import torch
 
 import predict_imagenet as demo
+import train_reconstruction_v2 as training
+
+
+@unittest.skipUnless((training.OUT.parent / "reconstruction_comparison.csv").exists(),
+                     "尚未生成新版评价记录")
+class RetrainingTest(unittest.TestCase):
+    def test_split_is_balanced_and_disjoint(self):
+        with (training.OUT / "train_samples.csv").open(encoding="utf-8-sig") as f:
+            manifest = list(csv.DictReader(f))
+        self.assertEqual(len({r["image"] for r in manifest}), 5400)
+        self.assertTrue(all(r["image"].startswith("train/") for r in manifest))
+        for part, count in (("fit", 25), ("holdout", 2)):
+            labels = Counter(r["imagenet1k"] for r in manifest if r["partition"] == part)
+            self.assertEqual(sorted(labels.values()), [count] * 200)
+
+    @unittest.skipUnless((training.OUT / "decoder_clean.pt").is_file(), "需要本地 V2 权重")
+    def test_selected_weights_and_versions(self):
+        self.assertEqual(demo._decoder_directory("v1"), demo.ARTIFACTS)
+        self.assertEqual(demo._decoder_directory("auto"), training.OUT.parent)
+        self.assertEqual(demo._decoder_directory("v2"), training.OUT.parent)
+        plan = json.loads((training.OUT / "plan.json").read_text(encoding="utf-8"))
+        for kind, alpha in training.CONDITIONS:
+            path = training.checkpoint_path(kind, alpha)
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+            cfg = ckpt["config"]
+            self.assertTrue(all(cfg[k] == v for k, v in plan.items()))
+            self.assertEqual((cfg["noise"], cfg["alpha"]), (kind, alpha))
+            self.assertEqual(len(ckpt["history"]), plan["epochs"])
+            best = max(ckpt["history"], key=lambda r: r["holdout_ssim"])
+            self.assertEqual(cfg["best_epoch"], best["epoch"])
+            self.assertEqual(cfg["best_holdout_ssim"], best["holdout_ssim"])
+            self.assertTrue(all(torch.isfinite(v).all() for v in ckpt["model"].values()))
+
+    def test_summary_matches_demo(self):
+        data = demo._load_comparison(training.OUT.parent)
+        self.assertEqual(len(data["rows"]), 25)
+        with (training.OUT.parent / "tradeoff/summary.csv").open(encoding="utf-8-sig") as f:
+            summary = list(csv.DictReader(f))
+        for row, ref in zip(data["rows"], summary, strict=True):
+            self.assertEqual(row["noise"], ref["noise_type"])
+            self.assertEqual(row["alpha"], float(ref["alpha"]))
+            self.assertAlmostEqual(row["mean_ssim"], float(ref["ssim"]))
 
 
 @unittest.skipUnless(demo.EXAMPLE.is_file() and demo.DECODER_PATH.is_file(),

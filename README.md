@@ -62,7 +62,9 @@ python predict_imagenet.py --serve --port 8000
 
 浏览器打开 `http://127.0.0.1:8000/`。支持图片拖拽/粘贴上传、切换三种噪声及 α/随机种子、对比clean与加噪后的Top-k、查看layer2中间特征伪彩热力图与传输量（FP32单样本392 KiB）。服务默认绑定 `127.0.0.1`，`--no-browser` 可禁止自动打开浏览器。
 
-页面第 06 卡片并排显示模型输入、无噪基线、非匹配重构和匹配重构。点击图片可放大。无噪基线固定由 `decoder_clean.pt` 重构。云端分类、非匹配解码器与匹配解码器共享同一份受扰特征。各列 SSIM、PSNR 都以预处理后的 224×224 模型视图为参照，下方依次报告非匹配相对无噪、匹配相对无噪、匹配相对非匹配的差值。第 07 卡片单列第十阶段 1000 张验证图的统计，单图结果仅供演示。
+页面第 06 卡片并排显示模型输入、无噪基线、非匹配重构和匹配重构。点击图片可放大。无噪基线固定由 `decoder_clean.pt` 重构。云端分类、非匹配解码器与匹配解码器共享同一份受扰特征。各列 SSIM、PSNR 都以预处理后的 224×224 模型视图为参照，下方依次报告非匹配相对无噪、匹配相对无噪、匹配相对非匹配的差值。第 07 卡片列出当前版本的验证集统计，单图结果仅供演示。
+
+默认启动时检查 V2 的 10 个权重文件和评价摘要。整套权重校验通过且比较表存在时使用 V2，否则沿用 V1。页面顶部显示实际版本。V1 展示第十阶段种子 11 的结果，V2 展示相同 1000 张验证图上三个噪声种子的均值。可用 `--decoder-version v1` 或 `--decoder-version v2` 指定版本。已启动的服务需要重新启动才能加载新的代码和权重。
 
 - 本地有 `val_25.JPEG` 时可点击「用验证集样图体验四图对照」，自动使用通道高斯 α=0.40、种子 0 和定标尺度。也可以上传图片并点击「开始推理」。首次推理后修改参数会自动更新，清除或更换图片会同步清除旧结果。
 - 「匹配档位」按钮切换 α=0.20、0.40、0.80 并恢复定标尺度。当前为无噪声时，点击档位会启用逐元素高斯。没有噪声时只显示输入与无噪基线。未训练的强度、权重缺失或自定义尺度与训练配置不符时，匹配列留空并说明原因。缺少无噪解码器时分类仍可使用。
@@ -141,6 +143,23 @@ python analyze_tradeoff.py
 ```
 
 只重算 CSV 可用 `python analyze_tradeoff.py --no-plots`，仅依赖 Python 标准库。复跑会更新 `artifacts/imagenet/tradeoff/` 中的相应数据和图，书面报告记录本次实测，换设备或权重后需与新结果区分。模型权重未纳入 Git，缺失时按前述训练预算重建。
+
+## 重构器 V2 等预算重训
+
+见[重训结果与样例](artifacts/imagenet/v2/report.md)、[新旧版本对照](artifacts/imagenet/v2/version_comparison.csv)及[训练曲线](artifacts/imagenet/v2/tradeoff/training.png)。第七至十一阶段原记录保留在 `artifacts/imagenet/`。V2 的训练与评价输出单独放在 `artifacts/imagenet/v2/`。V2 是训练版本，模型结构仍为 FeatureDecoder-v1。
+
+```powershell
+python -u train_reconstruction_v2.py
+python -u evaluate_tradeoff.py --version v2
+python analyze_tradeoff.py --version v2
+python compare_reconstruction.py
+python -m unittest -v test_predict_imagenet test_tradeoff
+python predict_imagenet.py --serve --decoder-version v2
+```
+
+训练需要支持 BF16 的 CUDA 设备，本机使用 RTX 4060 Laptop GPU。按类别从 Tiny train 内抽取 25 张拟合、2 张留出，留出集排除 V1 训练图。每组独立初始化并按相同顺序训练 10 轮，每轮用同一组留出噪声计算平均 SSIM，取最高轮次。各组使用相同批量 16、Adam、L1 和余弦学习率计划。仅在训练时缓存半精度特征和 8 位 RGB 目标图，正式评价使用 FP32 重新提取特征。抽样清单、参数和每轮指标见 `v2/reconstruction/`。训练脚本会跳过同一计划已完成的组，中断的组从头开始。
+
+正式评价仍使用第十一阶段的 1000 张验证图、批量 2 和噪声种子 11、22、33。比较脚本要求旧版的权重和评价记录也在本机，并核对两版样本、实际扰动均方值、分类正确数及权重摘要。若仅需 V2 的表格与图片，可跳过版本比较步骤。权重文件 `.pt` 由 Git 忽略，迁移时需另行复制或重训。不同设备与重复训练可能产生小幅差异。
 
 ## 文件
 
