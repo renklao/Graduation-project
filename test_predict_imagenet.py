@@ -15,6 +15,12 @@ import train_reconstruction_v2 as training
 @unittest.skipUnless((training.OUT.parent / "reconstruction_comparison.csv").exists(),
                      "尚未生成新版评价记录")
 class RetrainingTest(unittest.TestCase):
+    def test_no_fallback_to_legacy_weights(self):
+        with patch.object(demo, "RECON_DIR", training.OUT / "missing"):
+            self.assertIsNone(demo._decoder_directory("auto"))
+            with self.assertRaises(ValueError):
+                demo._decoder_directory("v2")
+
     def test_split_is_balanced_and_disjoint(self):
         with (training.OUT / "train_samples.csv").open(encoding="utf-8-sig") as f:
             manifest = list(csv.DictReader(f))
@@ -26,7 +32,8 @@ class RetrainingTest(unittest.TestCase):
 
     @unittest.skipUnless((training.OUT / "decoder_clean.pt").is_file(), "需要本地 V2 权重")
     def test_selected_weights_and_versions(self):
-        self.assertEqual(demo._decoder_directory("v1"), demo.ARTIFACTS)
+        with self.assertRaises(ValueError):
+            demo._decoder_directory("v1")
         self.assertEqual(demo._decoder_directory("auto"), training.OUT.parent)
         self.assertEqual(demo._decoder_directory("v2"), training.OUT.parent)
         plan = json.loads((training.OUT / "plan.json").read_text(encoding="utf-8"))

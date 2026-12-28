@@ -1,4 +1,4 @@
-"""训练/评价基于layer2特征的图像重构器（不训练分类器）。"""
+"""V2 重构器结构和单组评价。训练入口为 train_reconstruction_v2.py。"""
 from __future__ import annotations
 
 import argparse
@@ -63,19 +63,10 @@ def batch_ssim(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return score.flatten(1).mean(1)
 
 
-def make_loader(path: Path, transform, categories: list[str], limit: int, seed: int,
-                batch_size: int, workers: int, shuffle: bool):
-    dataset = make_tiny_dataset(path, transform, categories, limit, seed)
-    loader_generator = torch.Generator().manual_seed(seed)
-    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle, num_workers=workers,
-                      pin_memory=torch.cuda.is_available(), drop_last=False,
-                      generator=loader_generator)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("train", "evaluate"))
-    parser.add_argument("--data", type=Path, required=True, help="train或val的ImageFolder目录")
+    parser.add_argument("mode", choices=("evaluate",))
+    parser.add_argument("--data", type=Path, required=True, help="Tiny ImageNet 的 val 目录")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--noise", choices=("clean", *NOISE_TYPES), default="clean")
     parser.add_argument("--alpha", type=float, default=0.0)
@@ -83,11 +74,9 @@ def main() -> None:
                         help="仅从独立拟合集估计的layer2全局标准差")
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--limit", type=int, default=1000)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--epochs", type=int, default=5)
+    parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--workers", type=int, default=0)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--out", type=Path, default=ROOT / "artifacts" / "imagenet" / "reconstruction")
+    parser.add_argument("--out", type=Path, default=ROOT / "artifacts/imagenet/v2/evaluation")
     args = parser.parse_args()
     if args.feature_std <= 0 or args.alpha < 0 or args.limit <= 0 or args.batch_size <= 0:
         raise ValueError("feature-std和样本/批量数量必须为正；alpha不能为负")
@@ -96,51 +85,20 @@ def main() -> None:
     if args.noise != "clean" and args.alpha == 0:
         raise ValueError("有噪条件下alpha必须大于0")
 
-    torch.manual_seed(args.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(args.seed)
+    if args.data.resolve().name.lower() != "val":
+        parser.error("评价仅使用 Tiny ImageNet 验证集")
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    config = checkpoint["config"]
+    if config.get("version") != "v2" or config.get("decoder") != "FeatureDecoder-v1":
+        raise ValueError("仅支持 V2 训练权重")
+    if not math.isclose(config["feature_std"], args.feature_std, abs_tol=5e-7):
+        raise ValueError("评价尺度与 V2 训练配置不一致")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = load_split_classifier(device)
-    loader = make_loader(args.data, split.preprocess, split.categories, args.limit, args.seed,
-                         args.batch_size, args.workers, args.mode == "train")
+    dataset = make_tiny_dataset(args.data, split.preprocess, split.categories, args.limit, seed=11)
+    loader = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.workers,
+                        pin_memory=device.type == "cuda")
     decoder = FeatureDecoder().to(device)
-    checkpoint_meta = {
-        "noise": args.noise, "alpha": args.alpha, "feature_std": args.feature_std,
-        "seed": args.seed, "decoder": "FeatureDecoder-v1", "split": "layer2",
-        "weights": "IMAGENET1K_V1", "preprocess": "official weights.transforms()",
-    }
-
-    if args.mode == "train":
-        optimizer = torch.optim.Adam(decoder.parameters(), lr=args.lr)
-        generator = make_generator(device, args.seed)
-        decoder.train()
-        for epoch in range(args.epochs):
-            total_loss, count = 0.0, 0
-            for images, _ in loader:
-                images = images.to(device, non_blocking=True)
-                target = to_rgb(images)
-                # 训练时解码器需要梯度，边端特征只能用 no_grad 而非 inference_mode。
-                with torch.no_grad():
-                    features = split.edge(images)
-                if args.noise != "clean":
-                    features = add_feature_noise(features, args.noise, args.alpha,
-                                                 args.feature_std, generator=generator)
-                prediction = decoder(features)
-                loss = F.l1_loss(prediction, target)
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                optimizer.step()
-                total_loss += float(loss.detach()) * len(images)
-                count += len(images)
-            print(f"epoch {epoch + 1}/{args.epochs}  L1={total_loss / count:.6f}")
-        args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"model": decoder.cpu().state_dict(), "config": checkpoint_meta}, args.checkpoint)
-        print(f"已保存重构器：{args.checkpoint}")
-        return
-
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if checkpoint.get("config", {}).get("decoder") != "FeatureDecoder-v1":
-        raise ValueError("重构器权重格式或版本不匹配")
     decoder.load_state_dict(checkpoint["model"])
     decoder.eval()
     generator = make_generator(device, args.seed + 100000)
@@ -164,7 +122,8 @@ def main() -> None:
             for i in range(min(len(images), 4 - len(sample_rows))):
                 sample_rows.append((target[i].cpu(), reconstruction[i].cpu()))
     args.out.mkdir(parents=True, exist_ok=True)
-    metrics = {**checkpoint["config"], "evaluation_noise": args.noise,
+    metrics = {**config, "evaluation_noise": args.noise, "evaluation_sample_seed": 11,
+               "evaluation_feature_std": args.feature_std,
                "evaluation_alpha": args.alpha, "evaluation_seed": args.seed + 100000,
                "samples": count, "mean_ssim": total_ssim / count,
                "mean_psnr_db": total_psnr / count}

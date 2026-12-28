@@ -1,4 +1,5 @@
-"""比较两版重构器。核对评价清单与噪声，导出逐组变化和同图并排样例。"""
+"""用历史指标比较两轮实验，样例只调用 V2 权重，保留原有对照图。"""
+import argparse
 import csv
 import json
 
@@ -67,14 +68,9 @@ def examples(samples):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     split = load_split_classifier(device)
     scale = meta["scale"]
-    versions = []
-    for version, folder in (("v1", BASE), ("v2", NEW)):
-        models, files = load_decoders(device, scale, version)
-        recorded = json.loads((folder / "tradeoff/metadata.json").read_text(encoding="utf-8"))
-        if dict(files.values()) != recorded["decoder_sha256"]:
-            raise ValueError("当前权重与运行记录不符")
-        versions.append(models)
-    # 第一批、同一噪声随机流，保证分类与两个版本的输入完全相同。
+    models, files = load_decoders(device, scale)
+    if dict(files.values()) != meta["decoder_sha256"]:
+        raise ValueError("当前权重与运行记录不符")
     batch = samples[:meta["batch_size"]]
     images = []
     for row in batch:
@@ -88,16 +84,14 @@ def examples(samples):
         observed = add_feature_noise(features, kind, .4, scale, generator=make_generator(device, seed))
         results = [(target, None)]
         for signal, decoder in ((features, CLEAN), (observed, CLEAN), (observed, (kind, .4))):
-            for models in versions:
-                output = models[decoder](signal)
-                results.append((output, batch_ssim(target, output)))
-        canvas = Image.new("RGB", (1712, 128 + 272 * len(batch)), "#f2f5f9")
+            output = models[decoder](signal)
+            results.append((output, batch_ssim(target, output)))
+        canvas = Image.new("RGB", (992, 128 + 272 * len(batch)), "#f2f5f9")
         draw = ImageDraw.Draw(canvas)
         draw.text((24, 14), f"{label}   /   α = 0.40   /   噪声随机种子 {seed}", font=font(25), fill="#192f4b")
-        for i, title in enumerate(("模型输入", "无噪基线   V1", "无噪基线   V2", "非匹配   V1",
-                                   "非匹配   V2", "匹配   V1", "匹配   V2")):
+        for i, title in enumerate(("模型输入", "无噪基线   V2", "非匹配   V2", "匹配   V2")):
             x = 24 + i * 240
-            color = "#00766e" if i in (2, 4, 6) else "#334a61"
+            color = "#00766e" if i else "#334a61"
             draw.text((x, 72), title, font=font(20), fill=color)
             tensor, ssim = results[i]
             for j, row in enumerate(batch):
@@ -106,8 +100,12 @@ def examples(samples):
                 canvas.paste(Image.fromarray(pixels), (x, y))
                 caption = row["image"] if ssim is None else f"SSIM  {ssim[j].item():.4f}"
                 draw.text((x, y + 229), caption, font=font(18), fill=color)
-        canvas.save(NEW / f"examples_{kind}.png")
+        canvas.save(NEW / f"v2_{kind}.png")
 
 
 if __name__ == "__main__":
-    examples(compare())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-history", action="store_true", help="同时从归档 CSV 重算历史差值")
+    if parser.parse_args().compare_history:
+        compare()
+    examples(read_rows(NEW / "tradeoff/samples.csv"))

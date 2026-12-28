@@ -37,20 +37,15 @@ class TradeoffTests(unittest.TestCase):
                     else:
                         self.assertEqual("" if value is None else str(value), actual[field])
 
-    def test_first_seed_reproduces_previous_reconstructions(self):
-        # 第九、十阶段的参照记录只覆盖种子 11 和无噪基线。
-        count = 0
+    def test_v2_checkpoint_references(self):
+        self.assertEqual(self.meta["decoder_version"], "v2")
+        self.assertEqual({r["decoder"] for r in self.runs}, set(self.meta["decoder_sha256"]))
         for row in self.runs:
-            if row["seed"] not in ("", "11"):
-                continue
-            tag = f"{row['noise_type']}_a{float(row['alpha']):.3f}_s11"
-            path = OUT.parent / "reconstruction" / f"{row['decoder'][:-3]}_eval_{tag}.json"
-            previous = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(previous["samples"], int(row["samples"]))
-            self.assertAlmostEqual(previous["mean_ssim"], float(row["ssim"]), delta=1e-6)
-            self.assertAlmostEqual(previous["mean_psnr_db"], float(row["psnr_db"]), delta=1e-4)
-            count += 1
-        self.assertEqual(count, 25)
+            if row["condition"] == "matched":
+                expected = f"decoder_match_{row['noise_type']}_a{float(row['alpha']):.3f}.pt"
+            else:
+                expected = "decoder_clean.pt"
+            self.assertEqual(row["decoder"], expected)
 
 
 if __name__ == "__main__":

@@ -78,7 +78,7 @@ python predict_imagenet.py --serve --port 8000
 
 页面第 06 卡片并排显示模型输入、无噪基线、非匹配重构和匹配重构。点击图片可放大。无噪基线固定由 `decoder_clean.pt` 重构。云端分类、非匹配解码器与匹配解码器共享同一份受扰特征。各列 SSIM、PSNR 都以预处理后的 224×224 模型视图为参照，下方依次报告非匹配相对无噪、匹配相对无噪、匹配相对非匹配的差值。第 07 卡片列出当前版本的验证集统计，单图结果仅供演示。
 
-默认启动时检查 V2 的 10 个权重文件和评价摘要。整套权重校验通过且比较表存在时使用 V2，否则沿用 V1。页面顶部显示实际版本。V1 展示第十阶段种子 11 的结果，V2 展示相同 1000 张验证图上三个噪声种子的均值。可用 `--decoder-version v1` 或 `--decoder-version v2` 指定版本。已启动的服务需要重新启动才能加载新的代码和权重。
+演示页只加载 V2。启动时核对 10 个权重文件、评价摘要和比较表。默认模式下校验失败仍可分类，显式指定 `--decoder-version v2` 时校验失败会停止启动。第 07 卡片展示 1000 张验证图上三个评价噪声种子的均值。
 
 - 本地有 `val_25.JPEG` 时可点击「用验证集样图体验四图对照」，自动使用通道高斯 α=0.40、种子 0 和定标尺度。也可以上传图片并点击「开始推理」。首次推理后修改参数会自动更新，清除或更换图片会同步清除旧结果。
 - 「匹配档位」按钮切换 α=0.20、0.40、0.80 并恢复定标尺度。当前为无噪声时，点击档位会启用逐元素高斯。没有噪声时只显示输入与无噪基线。未训练的强度、权重缺失或自定义尺度与训练配置不符时，匹配列留空并说明原因。缺少无噪解码器时分类仍可使用。
@@ -113,50 +113,15 @@ python -u evaluate_imagenet.py --calibration data/imagenet/tiny-imagenet-200/tra
 
 共 46 个条件（1 个 clean 基线 + 3 噪声×5 强度×3 种子），准确率变化以 clean 行为基准计算。
 
-## 重构隐私预实验
+## 重构与隐私效用评价（第七、九至十一阶段）
 
-从 `artifacts/imagenet/feature_std.json`（或 `pilot_classification.json`）读取 `feature_std_from_calibration`，将其实际数值替换下面的 `<S>`（不要原样输入）：
+系统仅使用 `artifacts/imagenet/v2/reconstruction/` 下的 1 个无噪重构器和 9 个匹配重构器。非匹配评价将加噪特征送入无噪重构器，匹配评价使用对应噪声和强度的重构器。第十一阶段联合评价固定使用 1000 张验证图，以平均 Top-1 至少 22.70% 为筛选条件。查看 [V2 全量对照表](artifacts/imagenet/v2/tradeoff/summary.csv) 和 [达标配置](artifacts/imagenet/v2/tradeoff/eligible.csv)。
 
-```powershell
-python imagenet_reconstruction.py train --data data/imagenet/tiny-imagenet-200/train --noise clean --alpha 0 --feature-std <S> --limit 1000 --batch-size 2 --epochs 2 --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
-python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise clean --alpha 0 --feature-std <S> --limit 1000 --batch-size 2 --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
-```
-
-之后使用相同训练预算训练匹配噪声解码器；无噪声解码器在加噪特征上评价为非匹配条件。验证图片不得用于训练解码器。由于输入原图只有64×64，脚本以模型预处理后的224×224视图作为重构目标，论文应说明这一点。
-
-## 非匹配噪声重构评价（第九阶段）
-
-复用第七阶段的 `decoder_clean.pt`，只在评价侧加噪，不重新训练：
+单独检查某个权重时可运行以下命令。抽样种子固定为 11，`--seed` 仅控制评价噪声。
 
 ```powershell
-python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --seed 11 --checkpoint artifacts/imagenet/reconstruction/decoder_clean.pt
+python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise gaussian --alpha 0.40 --feature-std 0.268650 --seed 11 --checkpoint artifacts/imagenet/v2/reconstruction/decoder_match_gaussian_a0.400.pt
 ```
-
-遍历 `--noise` 三种与 `--alpha` 五档共 15 个条件。`--seed` 固定为 11：它同时决定评价集抽样与噪声随机种子，改动会换掉评价图像、破坏条件间可比性。每个条件输出 `{stem}_eval_{noise}_a{alpha}_s{seed}.json`（含 `mean_ssim`、`mean_psnr_db` 与 `evaluation_noise/alpha`）和 4 张目标图｜重构图拼接 PNG；JSON 里的 `noise`/`alpha` 来自 checkpoint 的 clean 配置，据此区分匹配与非匹配条件。
-
-## 匹配噪声重构评价（第十阶段）
-
-训练预算与第七、九阶段保持一致：train 1000 样本、batch 2、epochs 2、默认 seed 11、lr 1e-4，只改变训练侧噪声条件；评价侧为 val 1000 样本、`--seed 11`、`--feature-std 0.268650`，与第九阶段完全相同，两组结果可直接比较。仅在核心档位 α=0.20、0.40、0.80 上训练按当前噪声条件拟合的解码器，3 噪声 × 3 档共 9 组；α=0.05、0.10 沿用第九阶段非匹配条件结果，并在汇总表里标注。
-
-```powershell
-python imagenet_reconstruction.py train --data data/imagenet/tiny-imagenet-200/train --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --epochs 2 --checkpoint artifacts/imagenet/reconstruction/decoder_match_gaussian_a0.200.pt
-python imagenet_reconstruction.py evaluate --data data/imagenet/tiny-imagenet-200/val --noise gaussian --alpha 0.20 --feature-std 0.268650 --limit 1000 --batch-size 2 --seed 11 --checkpoint artifacts/imagenet/reconstruction/decoder_match_gaussian_a0.200.pt
-```
-
-checkpoint 的 `noise`/`alpha` 与评价侧 `evaluation_noise`/`evaluation_alpha` 一致即为匹配条件，据此与非匹配产物区分。产物命名 `decoder_match_{noise}_a{alpha}_eval_{noise}_a{alpha}_s11.json`；`.pt` 被 `.gitignore` 的 `artifacts/**/*.pt` 忽略，换机器需重训。`--seed` 固定 11 的理由同第九阶段，重构侧未做多种子，跨种子波动见第八阶段分类侧的 3 个种子。
-
-## 第十一阶段：隐私、效用与额外开销
-
-查看 [实验报告与三张图](artifacts/imagenet/tradeoff/report.md)、[全量对照表](artifacts/imagenet/tradeoff/summary.csv) 和 [通过筛选的对照表](artifacts/imagenet/tradeoff/eligible.csv)。第八阶段的 10000 张全量分类结果保留作独立参考。第十一阶段固定沿用第九、十阶段的 val 1000 张图，重新联合测量 Top-1 和重构指标。无噪 Top-1 为 24.70%，以跨噪声种子的平均 Top-1 至少 22.70% 为筛选条件。
-
-在项目根目录运行。第一条需要 Tiny 验证集、第五阶段的 `feature_std.json`、官方分类权重，以及第七、十阶段的 10 个本地解码器 `.pt`。第二条可直接用仓库中的记录独立重绘，需 Matplotlib 和中文字体（如微软雅黑或 Noto Sans CJK SC）。
-
-```powershell
-python -u evaluate_tradeoff.py
-python analyze_tradeoff.py
-```
-
-只重算 CSV 可用 `python analyze_tradeoff.py --no-plots`，仅依赖 Python 标准库。复跑会更新 `artifacts/imagenet/tradeoff/` 中的相应数据和图，书面报告记录本次实测，换设备或权重后需与新结果区分。模型权重未纳入 Git，缺失时按前述训练预算重建。
 
 ## 重构器 V2 等预算重训
 
@@ -173,7 +138,7 @@ python predict_imagenet.py --serve --decoder-version v2
 
 训练需要支持 BF16 的 CUDA 设备，本机使用 RTX 4060 Laptop GPU。按类别从 Tiny train 内抽取 25 张拟合、2 张留出，留出集排除 V1 训练图。每组独立初始化并按相同顺序训练 10 轮，每轮用同一组留出噪声计算平均 SSIM，取最高轮次。各组使用相同批量 16、Adam、L1 和余弦学习率计划。仅在训练时缓存半精度特征和 8 位 RGB 目标图，正式评价使用 FP32 重新提取特征。抽样清单、参数和每轮指标见 `v2/reconstruction/`。训练脚本会跳过同一计划已完成的组，中断的组从头开始。
 
-正式评价仍使用第十一阶段的 1000 张验证图、批量 2 和噪声种子 11、22、33。比较脚本要求旧版的权重和评价记录也在本机，并核对两版样本、实际扰动均方值、分类正确数及权重摘要。若仅需 V2 的表格与图片，可跳过版本比较步骤。权重文件 `.pt` 由 Git 忽略，迁移时需另行复制或重训。不同设备与重复训练可能产生小幅差异。
+正式评价仍使用第十一阶段的 1000 张验证图、批量 2 和噪声种子 11、22、33。`compare_reconstruction.py` 只加载 V2 并输出四图样例。可选 `--compare-history` 仅使用归档指标计算新旧差值。V1 权重已移除，历史对照图和记录仅作留档。只需重算 CSV 时可运行 `python analyze_tradeoff.py --no-plots`，绘图需要 Matplotlib 和中文字体。权重文件 `.pt` 由 Git 忽略，迁移时需另行复制或重训。不同设备与重复训练可能产生小幅差异。
 
 ## 文件
 
@@ -184,6 +149,7 @@ python predict_imagenet.py --serve --decoder-version v2
 - `predict_imagenet.py`：单张图片预测（CLI），以及 `--serve` 交互式演示页面。
 - `calibrate_feature_std.py`：第五阶段训练子集特征尺度校准，固定噪声尺度与配置。
 - `evaluate_imagenet.py`：分类基线与加噪效用实验。
-- `imagenet_reconstruction.py`：重构器训练与SSIM/PSNR评价。
+- `imagenet_reconstruction.py`：共用重构网络、SSIM/PSNR 和 V2 单组评价。
+- `train_reconstruction_v2.py`：整套 V2 重构器训练及选模。
 - `evaluate_tradeoff.py`：固定样本、计时、联合评价和逐种子记录。
 - `analyze_tradeoff.py`：核验记录、计算变化与跨种子波动、筛选配置及绘图。

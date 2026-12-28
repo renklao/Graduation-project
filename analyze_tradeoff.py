@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import mean, median, stdev
 
 BASE = Path(__file__).resolve().parent / "artifacts/imagenet"
-OUT = BASE / "tradeoff"
+OUT = BASE / "v2/tradeoff"
 LIMIT_PP = 2
 METHODS = {
     "gaussian": ("逐元素高斯", "#1165ad", "o"),
@@ -252,18 +252,15 @@ def plot(summary, meta):
 
 
 def main():
-    global OUT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--version", choices=("v2",), default="v2")
     parser.add_argument("--no-plots", action="store_true", help="仅用标准库生成 CSV")
     args = parser.parse_args()
-    OUT = (BASE / "v2" if args.version == "v2" else BASE) / "tradeoff"
     runs = read_csv("runs.csv")
     meta = json.loads((OUT / "metadata.json").read_text(encoding="utf-8"))
     validate(runs, meta)
     summary = summarize(runs)
-    if args.version == "v2":
-        write_comparison(summary)
+    write_comparison(summary)
     for name, rows in [("summary", summary), ("eligible", [r for r in summary if r["eligible"]])]:
         with (OUT / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(summary[0]))

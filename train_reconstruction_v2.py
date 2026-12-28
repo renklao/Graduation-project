@@ -107,13 +107,6 @@ def train_one(x, y, plan, kind, alpha):
     torch.manual_seed(INIT)
     model = FeatureDecoder().to(device=x.device, memory_format=torch.channels_last)
     scale = plan["feature_std"]
-    old_path = BASE / "reconstruction" / path.name
-    if old_path.exists():
-        reference = FeatureDecoder().to(device=x.device, memory_format=torch.channels_last)
-        reference.load_state_dict(torch.load(old_path, map_location="cpu", weights_only=True)["model"])
-        config["previous_holdout"] = assess(reference, x, y, kind, alpha, scale)
-        print(name, "旧版留出集 L1/SSIM/PSNR", config["previous_holdout"])
-        del reference
     optimizer = torch.optim.Adam(model.parameters(), lr=LR, fused=True)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS, eta_min=4e-5)
     order = make_generator(x.device, SHUFFLE)

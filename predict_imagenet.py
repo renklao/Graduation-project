@@ -42,7 +42,7 @@ MAX_IMAGE_BYTES = 12 * 1024 * 1024
 DEFAULT_FEATURE_STD = 1.0
 ROOT = Path(__file__).resolve().parent
 ARTIFACTS = ROOT / "artifacts" / "imagenet"
-RECON_DIR = ARTIFACTS / "reconstruction"
+RECON_DIR = ARTIFACTS / "v2/reconstruction"
 DECODER_PATH = RECON_DIR / "decoder_clean.pt"
 EXAMPLE = ROOT / "data/imagenet/tiny-imagenet-200/val/images/val_25.JPEG"
 MATCHED_DECODER_RE = re.compile(
@@ -106,11 +106,11 @@ def _load_comparison(directory: Path) -> dict:
     return result
 
 
-def _decoder_directory(version: str) -> Path:
-    """只在整套 V2 权重与本轮评价一致时启用，避免混用两次实验。"""
-    if version == "v1":
-        return ARTIFACTS
-    directory = ARTIFACTS / "v2"
+def _decoder_directory(version: str) -> Path | None:
+    """只使用通过校验的 V2。默认模式下权重缺失时仍可分类。"""
+    if version not in ("auto", "v2"):
+        raise ValueError("仅支持 V2 重构器")
+    directory = RECON_DIR.parent
     try:
         meta = json.loads((directory / "tradeoff/metadata.json").read_text(encoding="utf-8"))
         hashes = meta["decoder_sha256"]
@@ -125,7 +125,7 @@ def _decoder_directory(version: str) -> Path:
         pass
     if version == "v2":
         raise ValueError("新版重构器未完整训练、评价或权重已变化，请检查 artifacts/imagenet/v2")
-    return ARTIFACTS
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -149,14 +149,15 @@ class InferenceEngine:
         self.decoder_path = None
         self.decoder_error = None
         directory = _decoder_directory(decoder_version)
-        self.decoder_version = "v1" if directory == ARTIFACTS else "v2"
-        self.clean_path = directory / "reconstruction/decoder_clean.pt"
-        self.matched_paths = _scan_matched_decoders(self.clean_path.parent)
-        self.comparison = _load_comparison(directory)
+        self.decoder_version = "v2"
+        self.clean_path = DECODER_PATH if directory else None
+        self.matched_paths = _scan_matched_decoders(RECON_DIR) if directory else {}
+        self.comparison = _load_comparison(RECON_DIR.parent)
         self._decoder_cache: dict[str, tuple[FeatureDecoder, float]] = {}
         self.decoder, clean_meta = self._get_decoder("clean")
         self.decoder_path = clean_meta.get("checkpoint")
-        self.decoder_error = clean_meta.get("error")
+        self.decoder_error = (clean_meta.get("error") if directory else
+                              "V2 权重或评价记录缺失、校验失败，仅提供分类")
 
     @staticmethod
     def _decoder_id(noise: str, alpha: float) -> str:
@@ -183,7 +184,7 @@ class InferenceEngine:
                 config = checkpoint["config"]
                 expected = dict(decoder="FeatureDecoder-v1", split="layer2", weights="IMAGENET1K_V1",
                                 noise=meta["noise"], alpha=meta["alpha"])
-                if (config.get("version", "v1") != self.decoder_version
+                if (config.get("version") != self.decoder_version
                         or any(config.get(k) != v for k, v in expected.items())):
                     raise ValueError("权重配置与解码器不符")
                 decoder = FeatureDecoder().to(self.device)
@@ -557,8 +558,8 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true", help="启动服务时不自动打开浏览器")
-    parser.add_argument("--decoder-version", choices=("auto", "v1", "v2"), default="auto",
-                        help="auto 优先使用完整评价后的新版重构器")
+    parser.add_argument("--decoder-version", choices=("auto", "v2"), default="auto",
+                        help="仅使用 V2。指定 v2 时校验失败会停止启动，auto 仍可分类")
     args = parser.parse_args()
 
     if args.serve:
@@ -1023,7 +1024,7 @@ async function api(url, opt){
     $('badges').innerHTML =
       '<span class="badge"><span class="dot"></span>模型已就绪</span>'+
       '<span class="badge">设备 <b>'+esc(c.device)+(c.cuda_name && c.device!=='cpu' ? ' · '+esc(c.cuda_name) : '')+'</b></span>'+
-      '<span class="badge">重构器 <b>'+c.decoder_version.toUpperCase()+'</b></span>'+
+      '<span class="badge">重构器 <b>'+(c.decoder_available?'V2':'不可用')+'</b></span>'+
       '<span class="badge">模型输出 <b>'+c.classes+' 类</b></span>'+
       '<span class="badge">切分 <b>'+esc(c.split_layer)+'</b></span>';
     $('archHint').textContent = c.arch;
@@ -1123,7 +1124,7 @@ function renderComparison(c){
   const cmp=c.comparison||{}, body=$('cmpBody'), note=$('cmpNote');
   if(!cmp.available){
     $('cmpHint').textContent='汇总表缺失';
-    body.innerHTML='<div class="empty" style="width:100%">未找到 <b>artifacts/imagenet/reconstruction_comparison.csv</b><br>先完成第十阶段并生成汇总表</div>';
+    body.innerHTML='<div class="empty" style="width:100%">未找到 <b>artifacts/imagenet/v2/reconstruction_comparison.csv</b><br>请运行 analyze_tradeoff.py 生成 V2 汇总表</div>';
     note.textContent='页面交互不依赖该表；它只用于展示正式实验结论。';
     return;
   }
@@ -1131,8 +1132,7 @@ function renderComparison(c){
   const non=cmp.rows.filter(r=>r.condition==='non_matched');
   const base=cmp.clean_baseline;
   const gains=rows.map(r=>r.ssim_gain_vs_nonmatched);
-  $('cmpHint').textContent=c.decoder_version.toUpperCase()+' · 1000 张 · '+
-    (c.decoder_version==='v2'?'3 个噪声种子均值':'种子 11')+' · '+rows.length+' 组匹配条件';
+  $('cmpHint').textContent='V2 · 1000 张 · 3 个噪声种子均值 · '+rows.length+' 组匹配条件';
   let html='<div class="csum">'+
     '<div class="vc"><div class="k">Clean 基线 SSIM (1000 样本)</div><div class="v">'+(base?base.mean_ssim.toFixed(4):'—')+'</div></div>'+
     '<div class="vc"><div class="k">ΔSSIM 范围（匹配 − 非匹配）</div><div class="v '+((Math.max(...gains)<0)?'good':'warn')+'">'+signed(Math.min(...gains),4)+' ~ '+signed(Math.max(...gains),4)+'</div></div>'+
