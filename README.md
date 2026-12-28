@@ -62,9 +62,12 @@ python predict_imagenet.py --serve --port 8000
 
 浏览器打开 `http://127.0.0.1:8000/`。支持图片拖拽/粘贴上传、切换三种噪声及 α/随机种子、对比clean与加噪后的Top-k、查看layer2中间特征伪彩热力图与传输量（FP32单样本392 KiB）。服务默认绑定 `127.0.0.1`，`--no-browser` 可禁止自动打开浏览器。
 
-页面第 06 卡片是中间特征重构的隐私侧演示：服务启动时扫描 `artifacts/imagenet/reconstruction/decoder_clean.pt` 与第十阶段的 `decoder_match_{noise}_a{alpha}.pt`，按请求懒加载并缓存 `FeatureDecoder-v1`，把同一批 clean 与加噪特征分别复原成图像，与模型输入视图并排显示，并给出单张图的 SSIM、PSNR 及二者相对 clean 的变化。卡片顶部可切换**非匹配条件**（`decoder_clean`，评价侧加噪、解码器未见过噪声）与**匹配条件**（按当前噪声+α 训练过，模拟知道加噪配置的攻击者）；匹配权重只在第十阶段核心档位 α=0.20/0.40/0.80 存在，其余档位该选项自动禁用并提示。切换后会标注实际生效的解码器，并列出第十阶段同条件 1000 样本统计 SSIM 供对照。目标图是权重预处理后的 224×224 中心裁剪视图，不是 64×64 源文件。单张图指标仅供交互演示，正式结论以第九、十阶段的 1000 样本统计为准。权重缺失时服务照常启动，仅该卡片显示不可用提示。CLI 预测不做重构。
+页面第 06 卡片并排显示模型输入、无噪基线、非匹配重构和匹配重构。点击图片可放大。无噪基线固定由 `decoder_clean.pt` 重构。云端分类、非匹配解码器与匹配解码器共享同一份受扰特征。各列 SSIM、PSNR 都以预处理后的 224×224 模型视图为参照，下方依次报告非匹配相对无噪、匹配相对无噪、匹配相对非匹配的差值。第 07 卡片单列第十阶段 1000 张验证图的统计，单图结果仅供演示。
 
-页面第 07 卡片直接读 `artifacts/imagenet/reconstruction_comparison.csv/.json`，列出第十阶段 9 组「匹配 − 非匹配」ΔSSIM、clean 基线与结论边界（SSIM 下降不等于差分隐私证明）。汇总表缺失时给出提示，不影响推理。接口上 `/api/config` 返回 `matched_decoders` 与 `comparison`，`/api/predict` 接受 `decoder=auto|clean|match`；`auto` 在当前条件存在匹配权重时自动使用，缺失则回落到非匹配解码器并在响应里标注，不静默改结论。
+- 本地有 `val_25.JPEG` 时可点击「用验证集样图体验四图对照」，自动使用通道高斯 α=0.40、种子 0 和定标尺度。也可以上传图片并点击「开始推理」。首次推理后修改参数会自动更新，清除或更换图片会同步清除旧结果。
+- 「匹配档位」按钮切换 α=0.20、0.40、0.80 并恢复定标尺度。当前为无噪声时，点击档位会启用逐元素高斯。没有噪声时只显示输入与无噪基线。未训练的强度、权重缺失或自定义尺度与训练配置不符时，匹配列留空并说明原因。缺少无噪解码器时分类仍可使用。
+- `/api/predict` 保留 `decoder=auto|clean|match` 及原有 `noisy` 字段。页面使用 `auto`，读取 `reconstruction.non_matched` 和 `reconstruction.matched` 的图像、SSIM 及 PSNR。缺失的结果为 `null`，原因见 `match_note`。CLI 预测不做重构。
+- 使用 `python -m unittest -v test_predict_imagenet` 核查基线一致性、共享特征和本地匹配权重。需本地数据与权重。
 
 噪声强度遵循 `sigma = alpha * s`。若 `artifacts/` 下已有 `feature_std.json` 或 `pilot_classification.json`，页面自动读取 `feature_std_from_calibration` 作为 `s` 默认值并标注「来自拟合集」；否则使用默认值1.0并标注「未拟合 · 默认值」。**该默认值仅供交互演示，不能作为正式实验的噪声强度依据。**
 
