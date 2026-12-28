@@ -25,6 +25,16 @@ def _official_wnid_index() -> dict[str, int] | None:
     return {value[0]: int(key) for key, value in data.items()}
 
 
+def tiny_candidate_ids(mapping: dict[str, int]) -> list[int]:
+    """核对 Tiny 官方类别清单的映射，返回按原 ImageNet-1K 编号升序的候选集。"""
+    official = _official_wnid_index()
+    if (not official or len(mapping) != 200 or len(set(mapping.values())) != 200
+            or any(not isinstance(i, int) or not 0 <= i < 1000 or official.get(w) != i
+                   for w, i in mapping.items())):
+        raise ValueError("Tiny 200 类候选集必须是 200 个不同的官方 ImageNet-1K 编号")
+    return sorted(mapping.values())
+
+
 def _norm(text: str) -> str:
     text = unicodedata.normalize("NFKD", text).lower().replace("_", " ")
     return " ".join(re.sub(r"[^a-z0-9 ]", " ", text).split())

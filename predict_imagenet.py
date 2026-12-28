@@ -36,6 +36,7 @@ from PIL import Image
 from imagenet_model import ARCH, EXPECTED_FEATURE_SHAPE, SPLIT_LAYER, load_split_classifier
 from imagenet_noise import NOISE_TYPES, add_feature_noise, make_generator
 from imagenet_reconstruction import FeatureDecoder, batch_ssim, to_rgb
+from tiny_imagenet_data import tiny_candidate_ids
 
 MAX_IMAGE_BYTES = 12 * 1024 * 1024
 DEFAULT_FEATURE_STD = 1.0
@@ -137,6 +138,12 @@ class InferenceEngine:
         self.device = device
         self.split = load_split_classifier(device)
         self.categories = self.split.categories
+        try:
+            calibration = json.loads((ARTIFACTS / "feature_std.json").read_text(encoding="utf-8"))
+            ids = tiny_candidate_ids(calibration["wnid_to_imagenet1k"])
+            self.tiny_ids = torch.tensor(ids, device=device)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.tiny_ids = None
         self.lock = threading.Lock()
         self.decoder = None           # 兼容字段：第七阶段 clean 解码器（非匹配条件）
         self.decoder_path = None
@@ -265,10 +272,18 @@ class InferenceEngine:
         Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
         return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
-    def _topk(self, logits: torch.Tensor, topk: int) -> list[dict]:
+    def _topk(self, logits: torch.Tensor, topk: int, candidates: int = 1000) -> list[dict]:
+        if candidates == 200:
+            if self.tiny_ids is None:
+                raise ValueError("缺少有效的 Tiny ImageNet 类别映射，请核对 feature_std.json 和官方类别索引")
+            logits = logits.index_select(0, self.tiny_ids)
+        elif candidates != 1000:
+            raise ValueError("候选类别数应为 1000 或 200")
         probs = logits.softmax(dim=0)
-        k = min(topk, len(self.categories))
-        scores, indices = probs.topk(k)
+        indices = logits.argsort(descending=True, stable=True)[:topk]
+        scores = probs[indices]
+        if candidates == 200:
+            indices = self.tiny_ids[indices]
         return [
             {"rank": i, "index": int(idx), "label": self.categories[int(idx)],
              "score": float(score)}
@@ -320,6 +335,7 @@ class InferenceEngine:
         feature_std = float(payload["feature_std"]) if "feature_std" in payload else _load_calibrated_std()[0]
         seed = int(payload.get("seed", 0))
         topk = max(1, min(int(payload.get("topk", 5)), 20))
+        candidates = payload.get("candidates", 1000)
         decoder_mode = payload.get("decoder", "auto")
         if decoder_mode not in ("auto", "clean", "match"):
             raise ValueError(f"未知解码器模式 {decoder_mode!r}")
@@ -346,8 +362,8 @@ class InferenceEngine:
                 )
                 sigma = alpha * feature_std
             noisy_logits = self.split.cloud(noisy_features)[0]
-            clean_top = self._topk(clean_logits, topk)
-            noisy_top = self._topk(noisy_logits, topk)
+            clean_top = self._topk(clean_logits, topk, candidates)
+            noisy_top = self._topk(noisy_logits, topk, candidates)
             f32 = features.float()
             delta = (noisy_features.float() - f32).norm().item()
             rel_delta = delta / max(f32.norm().item(), 1e-9)
@@ -380,6 +396,7 @@ class InferenceEngine:
             "feature_std": feature_std,
             "seed": seed,
             "topk": topk,
+            "candidates": candidates,
             "elapsed_ms": elapsed,
             "decode_ms": decode_ms,
             "rel_feature_delta": rel_delta,
@@ -399,6 +416,7 @@ class InferenceEngine:
             "device": str(self.device),
             "cuda_name": torch.cuda.get_device_name(0) if self.device.type == "cuda" else "CPU",
             "classes": len(self.categories),
+            "tiny_candidates_available": self.tiny_ids is not None,
             "feature_shape": list(EXPECTED_FEATURE_SHAPE),
             "feature_kib": int(np.prod(EXPECTED_FEATURE_SHAPE)) * 4 / 1024,
             "feature_std": std,
@@ -514,15 +532,16 @@ def serve(port: int, host: str, open_browser: bool, decoder_version: str = "auto
         server.server_close()
 
 
-def predict_cli(image_path: Path, topk: int) -> None:
+def predict_cli(image_path: Path, topk: int, candidates: int = 1000) -> None:
     if not image_path.is_file():
         raise FileNotFoundError(image_path)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     engine = InferenceEngine(device)
     data_url = "data:image/png;base64," + base64.b64encode(image_path.read_bytes()).decode("ascii")
-    result = engine.predict({"image": data_url, "topk": topk, "noise": "clean"},
+    result = engine.predict({"image": data_url, "topk": topk, "noise": "clean", "candidates": candidates},
                             want_reconstruction=False)
     print(f"图片: {image_path}")
+    print(f"候选范围：{candidates} 类，分数仅在该范围内归一化")
     for item in result["clean"]:
         print(f"Top-{item['rank']}: {item['label']} ({item['score']:.2%})")
 
@@ -532,6 +551,8 @@ def main() -> None:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("image", type=Path, nargs="?", help="待分类图片路径（CLI 模式）")
     parser.add_argument("--topk", type=int, default=5, help="CLI 模式返回的类别数")
+    parser.add_argument("--candidates", type=int, choices=(1000, 200), default=1000,
+                        help="CLI 模式候选范围，200 表示限定 Tiny ImageNet 类别")
     parser.add_argument("--serve", action="store_true", help="启动交互式 Web 页面")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
@@ -543,7 +564,7 @@ def main() -> None:
     if args.serve:
         serve(args.port, args.host, not args.no_browser, args.decoder_version)
     elif args.image is not None:
-        predict_cli(args.image, args.topk)
+        predict_cli(args.image, args.topk, args.candidates)
     else:
         parser.error("请提供图片路径，或使用 --serve 启动交互页面")
 
@@ -836,7 +857,7 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
             <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 002 2h12a2 2 0 002-2v-3"/>
           </svg>
           <div class="t1">上传一张图片开始推理</div>
-          <div class="t2">支持 JPG / PNG / WEBP 等格式<br>ImageNet-1K 1000 类 · 单张推理</div>
+          <div class="t2">支持 JPG / PNG / WEBP 等格式<br>ImageNet-1K · 单张推理</div>
           <input type="file" id="file" accept="image/*">
         </div>
         <div class="preview" id="preview">
@@ -872,6 +893,13 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
           </div>
         </div>
         <div class="field">
+          <label class="lab" for="candidates"><span>分类候选范围</span><small>分类头固定 1000 类</small></label>
+          <select class="inp" id="candidates">
+            <option value="1000">ImageNet 全部 1000 类 · 主实验</option>
+            <option id="tinyOption" value="200" disabled>Tiny 限定 200 类 · 补充实验</option>
+          </select>
+        </div>
+        <div class="field">
           <div class="lab"><span>Top-k 展示</span><small>最多 10</small></div>
           <select class="inp" id="topk"><option>3</option><option selected>5</option><option>8</option><option>10</option></select>
         </div>
@@ -892,13 +920,14 @@ footer code{font:10.5px var(--mono);color:var(--muted);background:rgba(9,16,30,.
           <div class="arrow"><span>›</span></div>
           <div class="node"><div class="ic">CLOUD</div><div class="nm">云端</div><div class="ds">layer3/4<br>fc</div></div>
           <div class="arrow"><span>›</span></div>
-          <div class="node"><div class="ic">OUTPUT</div><div class="nm">Top-k</div><div class="ds">softmax<br>1000 类</div></div>
+          <div class="node"><div class="ic">OUTPUT</div><div class="nm">Top-k</div><div class="ds" id="outputScope">softmax<br>1000 类</div></div>
         </div>
         <div class="pipe-meta" id="pipeMeta"></div>
       </section>
 
       <section class="card">
         <div class="card-h"><h2><span class="idx">04</span> 分类效用对比</h2><span class="hint" id="timeHint">等待推理</span></div>
+        <p class="hint" id="scopeNote" aria-live="polite"></p>
         <div class="dual">
           <div class="pane" id="paneClean">
             <div class="pane-h"><div class="nm"><i></i> Clean 基线</div><div class="meta">无噪声</div></div>
@@ -995,11 +1024,15 @@ async function api(url, opt){
       '<span class="badge"><span class="dot"></span>模型已就绪</span>'+
       '<span class="badge">设备 <b>'+esc(c.device)+(c.cuda_name && c.device!=='cpu' ? ' · '+esc(c.cuda_name) : '')+'</b></span>'+
       '<span class="badge">重构器 <b>'+c.decoder_version.toUpperCase()+'</b></span>'+
-      '<span class="badge">类别 <b>'+c.classes+'</b></span>'+
+      '<span class="badge">模型输出 <b>'+c.classes+' 类</b></span>'+
       '<span class="badge">切分 <b>'+esc(c.split_layer)+'</b></span>';
     $('archHint').textContent = c.arch;
     $('mapClean').src = PH; $('mapNoisy').src = PH;
     $('example').hidden=!c.example_available;
+    $('tinyOption').disabled=!c.tiny_candidates_available;
+    if(!c.tiny_candidates_available) $('tinyOption').textContent='Tiny 200 类映射不可用';
+    if(c.tiny_candidates_available && new URLSearchParams(location.search).get('candidates')==='200')
+      $('candidates').value='200';
     if(!c.decoder_available) $('reconNote').textContent=c.decoder_error||'缺少无噪解码器，仍可分类。';
     $('fstd').value = c.feature_std;
     const src=$('fstdSrc');
@@ -1023,6 +1056,11 @@ function selectNoise(v){
 
 function refreshPipe(){
   const c=S.cfg; if(!c) return;
+  const size=$('candidates').value;
+  $('outputScope').innerHTML='softmax<br>'+size+' 类';
+  $('scopeNote').textContent=size==='200'
+    ? '限定 Tiny 200 类 · 仅在候选集内归一化。集合外的图片也会被分到其中一类，编号沿用 ImageNet-1K。'
+    : '主实验 · 在 ImageNet 全部 1000 类中计算分数并排序。';
   const sigma = S.noise==='clean' ? 0 : parseFloat($('alpha').value)*parseFloat($('fstd').value||1);
   $('featDs').innerHTML = c.feature_shape.join('×')+'<br>'+(S.noise==='clean'?'原始传输':'加噪传输');
   $('pipeMeta').innerHTML =
@@ -1200,7 +1238,7 @@ $('drop').addEventListener('drop',e=>loadFile(e.dataTransfer.files[0]));
 document.addEventListener('paste',e=>{ const it=[...(e.clipboardData||{}).items||[]].find(i=>i.type.startsWith('image/')); if(it) loadFile(it.getAsFile()); });
 $('clear').addEventListener('click',clearImage);
 $('alpha').addEventListener('input',e=>{ $('alphaVal').textContent=parseFloat(e.target.value).toFixed(2); parametersChanged(); });
-for(const id of ['fstd','seed','topk']) $(id).addEventListener('input',parametersChanged);
+for(const id of ['fstd','seed','topk','candidates']) $(id).addEventListener('input',parametersChanged);
 for(const b of $('presets').querySelectorAll('button')) b.onclick=()=>{
   $('alpha').value=b.dataset.alpha; $('alphaVal').textContent=(+b.dataset.alpha).toFixed(2);
   $('fstd').value=S.cfg.feature_std;
@@ -1223,7 +1261,7 @@ async function run(){
     if(!(scale>0)||!Number.isSafeInteger(seed)) throw new Error('请输入正数特征尺度和整数种子');
     const d = await api('/api/predict',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({image:S.image, noise:S.noise, alpha:clean?0:+$('alpha').value,
-        feature_std:scale, seed, topk:+$('topk').value, decoder:'auto'})});
+        feature_std:scale, seed, topk:+$('topk').value, candidates:+$('candidates').value, decoder:'auto'})});
     if(revision===S.revision) render(d);
   }catch(e){ if(revision===S.revision){resetResults('推理失败');toast(e.message);} }
   finally{ if(revision===S.revision){btn.disabled=false; btn.textContent='重新推理';} }

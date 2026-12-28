@@ -50,9 +50,23 @@ python prepare_tiny_imagenet.py
 python predict_imagenet.py "C:\path\to\photo.jpg" --topk 5
 ```
 
-输出是ImageNet-1K的1000类Top-k。它用于单图演示，不等价于Tiny ImageNet-200测试准确率。
+默认输出 ImageNet-1K 全部 1000 类的 Top-k。添加 `--candidates 200` 可限定 Tiny 的 200 类。单图演示中分数仅在所选候选范围内归一化，类别编号仍为 ImageNet-1K 编号。输入若属于候选集之外，限定模式也会给出集合内的类别。
+
+### 补充实验：限定 Tiny 200 类候选范围
+
+主实验保留 1000 类 Top-1。补充实验在相同分类得分中只对 Tiny 对应的 200 列排序，无需训练或更换权重。全量 10000 张上，无噪 Top-1 分别为 23.24% 与 47.50%。见[实验报告](artifacts/imagenet/candidates/report.md)、[分类汇总](artifacts/imagenet/candidates/summary.csv)和[固定子集与重构对照](artifacts/imagenet/candidates/fixed_tradeoff.csv)。
+
+```powershell
+python -u evaluate_candidates.py
+python plot_candidates.py
+python -m unittest -v test_candidates
+```
+
+第一条读取 Tiny 验证集、第五阶段标定、第八阶段分类结果和 V2 联合评价记录，重新计算两种口径。脚本逐条核对旧版正确数和固定子集噪声后输出到 `artifacts/imagenet/candidates/`。使用原实验的 CUDA 环境复跑，换设备导致随机流或数值不同会触发核验失败。绘图只需汇总 CSV、Matplotlib 和中文字体。
 
 ### 交互式演示页面
+
+在「分类候选范围」切换 1000 类和 200 类，或在页面地址后加 `?candidates=200` 直接打开限定模式。接口 `/api/predict` 接受数值字段 `candidates`，默认 1000。限定模式需要 `feature_std.json` 中的类别映射和 `imagenet_class_index.json`。
 
 `predict_imagenet.py` 内置零额外依赖的本地Web服务（仅标准库 `http.server`，无需Flask/FastAPI）：
 
